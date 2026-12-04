@@ -46,7 +46,7 @@ const RULES = [
       const found = list ? ` Tracks found: ${list}.` : "";
       return (
         "This file has no track this converter can copy into MP4 (H.264, H.265/HEVC, AV1 video; " +
-        "AAC, MP3, Opus, FLAC, AC-3 audio)." +
+        "AAC, MP3, Opus, FLAC, AC-3, E-AC-3 audio)." +
         found
       );
     },

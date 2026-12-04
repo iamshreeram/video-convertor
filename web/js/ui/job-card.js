@@ -9,6 +9,7 @@ import { icon } from "../core/icons.js";
 import { formatBytes, formatDuration, formatEta, formatSpeed } from "../core/format.js";
 import { formatDiagnostics } from "../core/diagnostics.js";
 import { describeError, describeWarning, offersSaveToFile } from "../core/errors.js";
+import { droppedTracks, summarizeDropped } from "../core/track-warnings.js";
 
 /** Display metadata per visible state. */
 const STATE_INFO = {
@@ -55,6 +56,7 @@ const CODEC_LABELS = {
   opus: "Opus",
   flac: "FLAC",
   ac3: "AC-3",
+  eac3: "E-AC-3",
 };
 
 const CHANNEL_LABELS = { 1: "Mono", 2: "Stereo" };
@@ -283,6 +285,14 @@ export function createJobCard(job, { onCancel, onRemove, onSaveToFile } = {}) {
     icon("check", { size: 16 }),
     savedTextEl,
   );
+
+  // Visible note about audio/video tracks left out of the MP4. Kept out of the DOM while empty;
+  // update() inserts it before the extras and removes it again when nothing was dropped.
+  const droppedEl = h("p", {
+    class: "job__dropped",
+    dataset: { testid: "job-dropped" },
+    attrs: { role: "status" },
+  });
 
   const extrasEl = h("div", { class: "job__extras" });
   const actionsEl = h("div", { class: "job__actions" });
@@ -636,6 +646,15 @@ export function createJobCard(job, { onCancel, onRemove, onSaveToFile } = {}) {
       warnList.replaceChildren(...warnings.map((w) => h("li", {}, describeWarning(w))));
       const n = warnings.length;
       setText(warnSummary, n === 1 ? "1 notice" : `${n} notices`);
+    }
+
+    // Dropped audio/video tracks: same warnings array, shown outside the collapsed list.
+    const droppedText = summarizeDropped(droppedTracks(warnings));
+    if (droppedText) {
+      setText(droppedEl, droppedText);
+      if (droppedEl.parentNode !== el) el.insertBefore(droppedEl, extrasEl);
+    } else if (droppedEl.parentNode) {
+      droppedEl.remove();
     }
 
     // Error panel.

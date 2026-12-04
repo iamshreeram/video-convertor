@@ -2602,6 +2602,102 @@ async function testT40(env) {
   return `cancel left the folder empty; full ${(size / 2 ** 20).toFixed(0)} MiB save landed as big_storage.mp4`;
 }
 
+// multi-audio + dropped track note: h264 + two AAC tracks (eng, fra) + one PCM track. PCM cannot
+// go into MP4, so it is dropped with a notice on the card; the two AAC tracks must survive.
+async function testT41(env) {
+  const src = await ensureSample("h264_2aac_pcm", [
+    "-f", "lavfi", "-i", "testsrc=duration=3:size=320x240:rate=24",
+    "-f", "lavfi", "-i", "sine=frequency=440:duration=3:sample_rate=48000",
+    "-f", "lavfi", "-i", "sine=frequency=660:duration=3:sample_rate=48000",
+    "-f", "lavfi", "-i", "sine=frequency=880:duration=3:sample_rate=48000",
+    "-map", "0:v", "-map", "1:a", "-map", "2:a", "-map", "3:a",
+    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "24",
+    "-c:a:0", "aac", "-c:a:1", "aac", "-c:a:2", "pcm_s16le",
+    "-metadata:s:a:0", "language=eng", "-metadata:s:a:1", "language=fra",
+  ]);
+  const page = await openApp(env, { url: shared.root });
+  const { pick, state } = await convertOne(page, src);
+  await expectDone(page, pick, state);
+  const card = cardOf(page, pick);
+
+  const dropped = card.locator(testid("job-dropped"));
+  assert((await dropped.count()) === 1, `job-dropped count ${await dropped.count()}, expected 1`);
+  assert(await dropped.isVisible(), "job-dropped is not visible");
+  const inDetails = await dropped.evaluate((el) => el.closest("details") !== null);
+  assert(!inDetails, "job-dropped sits inside a collapsed details element");
+  const droppedText = await cardText(page, pick, testid("job-dropped"));
+  assert(
+    /Not included in the MP4/.test(droppedText) && /PCM/.test(droppedText),
+    `job-dropped text "${droppedText}"`,
+  );
+  assert((await card.locator(testid("job-warnings")).count()) === 1, "job-warnings list is missing");
+
+  const dest = path.join(WORK, "t41-multi.mp4");
+  await downloadFrom(page, pick, dest);
+  const out = await probeFull(dest);
+  const video = out.streams.filter((s) => s.type === "video");
+  const audio = out.streams.filter((s) => s.type === "audio");
+  assert(video.length === 1 && audio.length === 2, `ffprobe streams ${JSON.stringify(codecSig(out))}`);
+  assert(
+    audio.every((s) => s.codec === "aac"),
+    `audio codecs ${JSON.stringify(audio.map((s) => s.codec))}`,
+  );
+  const dec = await ffmpegDecode(dest, null);
+  assert(dec.code === 0 && dec.lines.length === 0, `decode: ${dec.lines.slice(0, 2).join(" / ")}`);
+
+  // a fully supported file on a fresh page: no notice at all
+  const clean = await openApp(env, { url: shared.root });
+  const plain = await convertOne(clean, fixture("h264_aac"));
+  await expectDone(clean, plain.pick, plain.state);
+  const noticeCount = await cardOf(clean, plain.pick).locator(testid("job-dropped")).count();
+  assert(noticeCount === 0, `fully supported file shows ${noticeCount} job-dropped element(s)`);
+  assertNoIssues(env);
+  return `1 video + 2 aac in output; notice "${droppedText.slice(0, 70)}"; supported file shows none`;
+}
+
+// E-AC-3 with three audio tracks: each one is kept (not dropped), and the output decodes.
+async function testT42(env) {
+  const encoders = await execFileAsync(FFMPEG, ["-hide_banner", "-encoders"], {
+    maxBuffer: 16 << 20,
+  });
+  if (!/ eac3 /.test(encoders.stdout)) {
+    skip("ffmpeg has no eac3 encoder");
+  }
+  const src = await ensureSample("h264_eac3x3", [
+    "-f", "lavfi", "-i", "testsrc=duration=3:size=320x240:rate=24",
+    "-f", "lavfi", "-i", "sine=frequency=440:duration=3:sample_rate=48000",
+    "-f", "lavfi", "-i", "sine=frequency=660:duration=3:sample_rate=48000",
+    "-f", "lavfi", "-i", "sine=frequency=880:duration=3:sample_rate=48000",
+    "-map", "0:v", "-map", "1:a", "-map", "2:a", "-map", "3:a",
+    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "24",
+    "-c:a", "eac3", "-ac", "6", "-b:a", "384k",
+    "-metadata:s:a:0", "language=eng", "-metadata:s:a:1", "language=fra", "-metadata:s:a:2", "language=deu",
+  ]);
+  const page = await openApp(env, { url: shared.root });
+  const { pick, state } = await convertOne(page, src);
+  await expectDone(page, pick, state);
+  const card = cardOf(page, pick);
+  const audioChips = await card.locator(testid("job-track")).evaluateAll(
+    (els) => els.filter((el) => el.dataset.kind === "audio").length,
+  );
+  assert(audioChips === 3, `audio chips ${audioChips}, expected 3`);
+
+  const dest = path.join(WORK, "t42-eac3x3.mp4");
+  await downloadFrom(page, pick, dest);
+  const out = await probeFull(dest);
+  const video = out.streams.filter((s) => s.type === "video");
+  const audio = out.streams.filter((s) => s.type === "audio");
+  assert(video.length === 1 && audio.length === 3, `ffprobe streams ${JSON.stringify(codecSig(out))}`);
+  assert(
+    audio.every((s) => s.codec === "eac3"),
+    `audio codecs ${JSON.stringify(audio.map((s) => s.codec))}`,
+  );
+  const { problems } = await verifyOutput(src, dest, null);
+  assert(problems.length === 0, problems.join("; "));
+  assertNoIssues(env);
+  return "3 E-AC-3 tracks kept (3 audio chips); output has 1 video + 3 eac3; ffmpeg decodes it";
+}
+
 const TESTS = [
   { id: "T1", title: "OPFS convert h264_aac at /video-convertor/ (chips, download, ffprobe, preview)", timeoutMs: 300000, run: testT1 },
   { id: "T2", title: "in-memory sink (?nofs=1) gives the same bytes, no OPFS files", timeoutMs: 300000, run: testT2 },
@@ -2643,6 +2739,8 @@ const TESTS = [
   { id: "T38", title: "folder dialog cancelled -> unchanged; 'normal downloads' is remembered; folder and downloads switchable", timeoutMs: 300000, run: testT38 },
   { id: "T39", title: "folder permission lost -> SAVE_DENIED, and 'Save to a file' recovers", timeoutMs: 300000, run: testT39 },
   { id: "T40", title: "big file into the chosen folder: cancel leaves the folder empty; a full save completes", big: true, timeoutMs: 1800000, run: testT40 },
+  { id: "T41", title: "multi-audio + dropped track note: PCM track shown in a visible notice, AAC tracks kept; supported file shows no notice", timeoutMs: 300000, run: testT41 },
+  { id: "T42", title: "E-AC-3 three-audio file: three eac3 tracks kept in the MP4 and decoded by ffmpeg", timeoutMs: 300000, run: testT42 },
 ];
 
 // ---------- main ----------

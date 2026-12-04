@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 
+use crate::eac3;
 use crate::ebml::{self, Header, MAX_HEADER_LEN};
 use crate::error::{Error, Result};
 use crate::source::{BufferedSource, Source};
@@ -39,6 +40,9 @@ pub struct MkvTrack {
     pub content_encoded: bool,
     /// File order = decode order.
     pub samples: Vec<SampleRef>,
+    /// E-AC-3 only: first skip reason found by the scan's lead check of an unlaced block
+    /// (DESIGN.md rev 6). Sticky: the first flaw in file order wins.
+    pub eac3_flaw: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -484,9 +488,23 @@ impl Draft {
                 laced: false,
                 content_encoded: false,
                 samples: Vec::new(),
+                eac3_flaw: None,
             },
         }
     }
+}
+
+/// Lead check of an unlaced E-AC-3 block (DESIGN.md rev 6). Reads the first `min(6, payload)`
+/// payload bytes right after the block header, which the scanner's buffered window normally
+/// already holds. A failed read is ignored: it never sets a flaw and never aborts the scan.
+fn eac3_lead_flaw<B: Source>(src: &mut B, offset: u64, payload: u64) -> Option<&'static str> {
+    let mut lead = [0u8; 6];
+    let want = payload.min(lead.len() as u64) as usize;
+    let head = lead.get_mut(..want)?;
+    if src.read_at(offset, head).is_err() {
+        return None;
+    }
+    eac3::check_lead(head, payload)
 }
 
 struct Scanner {
@@ -1109,7 +1127,12 @@ impl Scanner {
                 .tracks
                 .get(track)
                 .is_some_and(|t| t.kind == TrackKind::Audio);
-            if is_audio {
+            // E-AC-3 laces are never expanded: the track is skipped as laced (DESIGN rev 6).
+            let is_eac3 = self
+                .tracks
+                .get(track)
+                .is_some_and(|t| t.codec_id == "A_EAC3");
+            if is_audio && !is_eac3 {
                 if let Some(b) = Self::read_lace(src, track, data, size, hdr, pts_ns, flags)? {
                     return Ok(Some(b));
                 }
@@ -1127,6 +1150,11 @@ impl Scanner {
         let offset = data
             .checked_add(hdr)
             .ok_or_else(|| invalid("block offset overflows"))?;
+        if let Some(t) = self.tracks.get_mut(track) {
+            if t.codec_id == "A_EAC3" && t.eac3_flaw.is_none() {
+                t.eac3_flaw = eac3_lead_flaw(src, offset, payload);
+            }
+        }
         let units = i128::from(self.cluster_tc) + i128::from(i16::from_be_bytes([r0, r1]));
         let pts_ns = units
             .checked_mul(i128::from(self.timecode_scale))

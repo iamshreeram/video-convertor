@@ -33,6 +33,7 @@ fn video(samples: Vec<SampleRef>, default_ns: Option<u64>) -> MkvTrack {
         audio: None,
         laced: false,
         content_encoded: false,
+        eac3_flaw: None,
         samples,
     }
 }
@@ -61,6 +62,7 @@ fn audio(
         }),
         laced: false,
         content_encoded: false,
+        eac3_flaw: None,
         samples,
     }
 }

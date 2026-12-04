@@ -3,6 +3,7 @@
 // plan.rs consumes these items in a later step; until then they are only exercised by tests.
 #![allow(dead_code)]
 
+use crate::eac3::{parse_eac3_au, MAX_AU_BYTES};
 use crate::error::{Error, Result};
 use crate::mkv::{AudioInfo, MkvTrack, SampleRef};
 use crate::source::Source;
@@ -100,6 +101,7 @@ pub(crate) fn prepare_audio<S: Source>(t: &MkvTrack, src: &mut S) -> Result<Prep
         AudioKind::Opus => prepare_opus(t, src),
         AudioKind::Flac => prepare_flac(t, info, channels, src),
         AudioKind::Ac3 => prepare_ac3(t, info, src),
+        AudioKind::Eac3 => prepare_eac3(t, info, src),
     }
 }
 
@@ -333,6 +335,7 @@ enum AudioKind {
     Opus,
     Flac,
     Ac3,
+    Eac3,
 }
 
 fn audio_kind(id: &str) -> Option<AudioKind> {
@@ -344,6 +347,7 @@ fn audio_kind(id: &str) -> Option<AudioKind> {
         "A_OPUS" => Some(AudioKind::Opus),
         "A_FLAC" => Some(AudioKind::Flac),
         "A_AC3" => Some(AudioKind::Ac3),
+        "A_EAC3" => Some(AudioKind::Eac3),
         _ => None,
     }
 }
@@ -768,6 +772,53 @@ fn prepare_ac3<S: Source>(t: &MkvTrack, info: &AudioInfo, src: &mut S) -> Result
     }))
 }
 
+/// E-AC-3 (DESIGN.md rev 5/6, section A). The first access unit is parsed in full; the per-sample
+/// lead check (sync word, numblkscod, fscod) was done by the scanner while it read the blocks.
+fn prepare_eac3<S: Source>(t: &MkvTrack, info: &AudioInfo, src: &mut S) -> Result<Prep<AudioPrep>> {
+    let Some(first) = t.samples.first() else {
+        return skip("no samples");
+    };
+    if first.size > MAX_AU_BYTES {
+        return skip("E-AC-3 access unit too large");
+    }
+    let au = read_vec(src, first.offset, first.size as usize)?;
+    let parsed = match parse_eac3_au(&au) {
+        Ok(p) => p,
+        Err(reason) => return skip(reason),
+    };
+    let Some(timescale) = timescale_of(info.sampling_frequency) else {
+        return skip("invalid sampling frequency");
+    };
+    // Dependent substreams can carry more channels than independent substream 0 alone.
+    let channels = if parsed.has_dependent && info.channels > parsed.channels && info.channels <= 16
+    {
+        info.channels
+    } else {
+        parsed.channels
+    };
+    // Every unlaced sample was checked by the scanner (DESIGN.md rev 6); the first flaw wins.
+    if let Some(reason) = t.eac3_flaw {
+        return skip(reason);
+    }
+    let entry = audio_entry(
+        b"ec-3",
+        channels,
+        16,
+        timescale,
+        &box_bytes(b"dec3", &parsed.dec3)?,
+    )?;
+    Ok(Prep::Ok(AudioPrep {
+        codec_name: "eac3",
+        entry,
+        timescale,
+        channels,
+        sample_rate: timescale,
+        frame: Some(1536),
+        last_duration: Some(1536),
+        trim: 0,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -792,6 +843,7 @@ mod tests {
             laced: false,
             content_encoded: false,
             samples: Vec::new(),
+            eac3_flaw: None,
         }
     }
 

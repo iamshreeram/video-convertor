@@ -23,7 +23,7 @@ pub struct PlanTrack {
     /// 1-based; video first, then audio, in file order.
     pub track_id: u32,
     pub kind: TrackKind,
-    /// "h264" | "hevc" | "av1" | "aac" | "mp3" | "opus" | "flac" | "ac3".
+    /// "h264" | "hevc" | "av1" | "aac" | "mp3" | "opus" | "flac" | "ac3" | "eac3".
     pub codec_name: String,
     pub language: String,
     pub timescale: u32,

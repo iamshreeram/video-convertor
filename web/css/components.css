@@ -495,6 +495,7 @@
     ". progress progress"
     ". stage stage"
     ". meters meters"
+    ". dropped dropped"
     "extras extras extras"
     "actions actions actions";
   align-items: center;
@@ -593,6 +594,20 @@
   content: "\00b7";
   margin-right: var(--space-2);
   color: var(--text-subtle);
+}
+
+.job__dropped {
+  grid-area: dropped;
+  margin: var(--space-2) 0 0;
+  padding: 8px 12px;
+  border: 1px solid var(--warning-border);
+  border-left-width: 3px;
+  border-radius: var(--radius-md);
+  background: var(--warning-soft);
+  color: var(--text);
+  font-size: 0.8125rem;
+  font-weight: 600;
+  overflow-wrap: anywhere;
 }
 
 .job__extras {
@@ -753,6 +768,7 @@
       "icon title meta status actions"
       ". progress progress progress progress"
       ". stage meters meters meters"
+      ". dropped dropped dropped dropped"
       "extras extras extras extras extras";
   }
 

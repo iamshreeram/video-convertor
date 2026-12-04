@@ -334,6 +334,33 @@ validate_truncated() {
   check_decode "$name" "$out" "$dir" "$file"
 }
 
+# check_audio_each NAME OUT DIR: with two or more audio streams, every audio
+# stream must decode on its own (-map 0:a:N). Single-audio outputs get no line.
+check_audio_each() {
+  local name="$1" out="$2" dir="$3"
+  local count n failed=""
+  if ! probe "$dir/out.audio" -select_streams a -show_entries stream=index -of csv=p=0 "$out"; then
+    report FAIL "$name" audio-each "ffprobe failed"
+    return
+  fi
+  count="$(wc -l <"$dir/out.audio" | tr -d ' ')"
+  if [ "$count" -lt 2 ]; then
+    return
+  fi
+  n=0
+  while [ "$n" -lt "$count" ]; do
+    if ! "$ffmpeg_bin" -v error -nostdin -i "$out" -map "0:a:$n" -f null - 2>"$dir/audio-$n.err"; then
+      failed="$failed a:$n"
+    fi
+    n=$((n + 1))
+  done
+  if [ -z "$failed" ]; then
+    report PASS "$name" audio-each "all $count audio streams decode (-map 0:a:N)"
+  else
+    report FAIL "$name" audio-each "decode failed for:$failed"
+  fi
+}
+
 validate_one() {
   local file="$1"
   local name dir out
@@ -353,6 +380,11 @@ validate_one() {
       report SKIP "$name" all "Vorbis is re-encoded in the browser (e2e T22)"
       return
       ;;
+    *pcm*)
+      # PCM cannot go into MP4 and is dropped on purpose; e2e T41 checks the notice.
+      report SKIP "$name" all "PCM track is dropped by design (e2e T41)"
+      return
+      ;;
   esac
 
   node "$smoke" "$file" "$out" >"$dir/smoke.json" 2>"$dir/smoke.err"
@@ -364,6 +396,7 @@ validate_one() {
   report PASS "$name" convert "exit 0"
 
   check_decode "$name" "$out" "$dir" "$file"
+  check_audio_each "$name" "$out" "$dir"
 
   # (3) stream parity: codec, type, geometry, audio format, in order.
   local fields="index,codec_name,codec_type,width,height,sample_rate,channels"
@@ -527,6 +560,34 @@ validate_one() {
   fi
 }
 
+# ensure_eac3_fixture: creates h264_eac3x3.mkv (3 E-AC-3 tracks, 3 s, 320x240)
+# when the fixtures dir lacks it and this ffmpeg has the eac3 encoder.
+ensure_eac3_fixture() {
+  local file="$fixtures_dir/h264_eac3x3.mkv"
+  if [ -f "$file" ]; then
+    return
+  fi
+  if ! "$ffmpeg_bin" -hide_banner -encoders 2>/dev/null | grep -q ' eac3 '; then
+    report SKIP "h264_eac3x3" generate "ffmpeg lists no eac3 encoder"
+    return
+  fi
+  if "$ffmpeg_bin" -v error -nostdin -y \
+    -f lavfi -i "testsrc=duration=3:size=320x240:rate=24" \
+    -f lavfi -i "sine=frequency=440:duration=3:sample_rate=48000" \
+    -f lavfi -i "sine=frequency=660:duration=3:sample_rate=48000" \
+    -f lavfi -i "sine=frequency=880:duration=3:sample_rate=48000" \
+    -map 0:v -map 1:a -map 2:a -map 3:a \
+    -c:v libx264 -pix_fmt yuv420p -g 24 \
+    -c:a eac3 -ac 6 -b:a 384k \
+    -metadata:s:a:0 language=eng -metadata:s:a:1 language=fra -metadata:s:a:2 language=deu \
+    -f matroska "$file"; then
+    echo "validate.sh: generated $file"
+  else
+    rm -f "$file"
+    report FAIL "h264_eac3x3" generate "ffmpeg could not create the E-AC-3 fixture"
+  fi
+}
+
 # ---- main ----
 
 for tool in node python3 "$ffmpeg_bin" "$ffprobe_bin"; do
@@ -543,6 +604,7 @@ fi
 write_helpers
 
 echo "validate.sh: fixtures=$fixtures_dir ffmpeg=$ffmpeg_bin ffprobe=$ffprobe_bin"
+ensure_eac3_fixture
 for file in "$fixtures_dir"/*.mkv; do
   if [ ! -f "$file" ]; then
     echo "FAIL no *.mkv files in $fixtures_dir"

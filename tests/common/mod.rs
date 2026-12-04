@@ -449,6 +449,8 @@ pub struct TrackInfo {
     pub width: f64,
     pub height: f64,
     pub volume: u16,
+    /// tkhd alternate_group (0 = none; audio tracks of a multi-audio file share group 1).
+    pub alternate_group: u16,
     pub language: String,
     pub edits: Vec<(u64, i64)>,
     pub entry_type: String,
@@ -607,6 +609,8 @@ impl Mp4 {
             )
         };
         let volume = be16(d, rest + 8 + 4 + 0);
+        // layout after the 8 reserved bytes: layer (rest+8), alternate_group (rest+10), volume (rest+12)
+        let alternate_group = be16(d, rest + 10);
         let wpos = rest + 8 + 2 + 2 + 2 + 2 + 36;
         let width = be32(d, wpos) as f64 / 65536.0;
         let height = be32(d, wpos + 4) as f64 / 65536.0;
@@ -721,6 +725,7 @@ impl Mp4 {
             width,
             height,
             volume,
+            alternate_group,
             language,
             edits,
             entry_type: entry.typ.clone(),
@@ -757,4 +762,141 @@ pub fn parse_descriptors(d: &[u8], mut pos: usize, end: usize) -> Vec<(u8, usize
     }
     assert_eq!(pos, end);
     v
+}
+
+// ---------------------------------------------------------------- E-AC-3 builder
+
+/// Fields of one E-AC-3 syncframe (ETSI TS 102 366 Annex E). `Default` is reference frame R0:
+/// 40 bytes, strmtyp 0, substreamid 0, fscod 0, numblkscod 3 (6 blocks), acmod 7, lfeon 1, bsid 16.
+#[derive(Clone, Debug)]
+pub struct Eac3Opts {
+    pub strmtyp: u8,
+    pub substreamid: u8,
+    /// 2-bit fscod. (For fscod 3 the following 2-bit field is fscod2; `numblkscod` holds it.)
+    pub fscod: u8,
+    /// 2-bit numblkscod (or fscod2 when fscod == 3).
+    pub numblkscod: u8,
+    pub acmod: u8,
+    pub lfeon: bool,
+    pub bsid: u8,
+    pub dialnorm: u8,
+    /// `Some(v)`: compre=1 and compr=v.
+    pub compr: Option<u8>,
+    /// Only written when acmod == 0.
+    pub dialnorm2: u8,
+    /// Only written when acmod == 0: `Some(v)`: compr2e=1 and compr2=v.
+    pub compr2: Option<u8>,
+    /// Only written when strmtyp == 1: `Some(v)`: chanmape=1 and chanmap=v.
+    pub chanmap: Option<u16>,
+    /// mixmdate=1: mixing metadata present, bsmod is then not written.
+    pub mixmdate: bool,
+    pub infomdate: bool,
+    /// Written only when mixmdate == 0 and infomdate == true.
+    pub bsmod: u8,
+    /// Total frame length in bytes (even, 4..=4096). Bits past this length are dropped.
+    pub len: usize,
+}
+impl Default for Eac3Opts {
+    fn default() -> Self {
+        Eac3Opts {
+            strmtyp: 0,
+            substreamid: 0,
+            fscod: 0,
+            numblkscod: 3,
+            acmod: 7,
+            lfeon: true,
+            bsid: 16,
+            dialnorm: 0,
+            compr: None,
+            dialnorm2: 0,
+            compr2: None,
+            chanmap: None,
+            mixmdate: false,
+            infomdate: false,
+            bsmod: 0,
+            len: 40,
+        }
+    }
+}
+
+/// MSB-first bit writer over a zeroed frame buffer; writes past the buffer end are dropped.
+struct BitWriter {
+    buf: Vec<u8>,
+    pos: usize,
+}
+impl BitWriter {
+    fn new(len: usize) -> Self {
+        BitWriter {
+            buf: vec![0; len],
+            pos: 0,
+        }
+    }
+    fn put(&mut self, v: u32, n: usize) {
+        for i in (0..n).rev() {
+            let byte = self.pos / 8;
+            if byte < self.buf.len() && (v >> i) & 1 == 1 {
+                self.buf[byte] |= 0x80 >> (self.pos % 8);
+            }
+            self.pos += 1;
+        }
+    }
+}
+
+/// One E-AC-3 syncframe of `o.len` bytes (BSI per ETSI TS 102 366 Annex E).
+pub fn eac3_frame_bytes(o: &Eac3Opts) -> Vec<u8> {
+    assert!(
+        o.len % 2 == 0 && (4..=4096).contains(&o.len),
+        "E-AC-3 frame length must be even and 4..=4096"
+    );
+    let mut w = BitWriter::new(o.len);
+    w.put(0x0B77, 16);
+    w.put(o.strmtyp as u32, 2);
+    w.put(o.substreamid as u32, 3);
+    w.put((o.len / 2 - 1) as u32, 11);
+    w.put(o.fscod as u32, 2);
+    w.put(o.numblkscod as u32, 2);
+    w.put(o.acmod as u32, 3);
+    w.put(o.lfeon as u32, 1);
+    w.put(o.bsid as u32, 5);
+    w.put(o.dialnorm as u32, 5);
+    w.put(o.compr.is_some() as u32, 1);
+    if let Some(c) = o.compr {
+        w.put(c as u32, 8);
+    }
+    if o.acmod == 0 {
+        w.put(o.dialnorm2 as u32, 5);
+        w.put(o.compr2.is_some() as u32, 1);
+        if let Some(c) = o.compr2 {
+            w.put(c as u32, 8);
+        }
+    }
+    if o.strmtyp == 1 {
+        w.put(o.chanmap.is_some() as u32, 1);
+        if let Some(m) = o.chanmap {
+            w.put(m as u32, 16);
+        }
+    }
+    w.put(o.mixmdate as u32, 1);
+    if o.mixmdate {
+        w.put(0xA5, 8); // nonzero mixing-metadata filler
+    } else {
+        w.put(o.infomdate as u32, 1);
+        if o.infomdate {
+            w.put(o.bsmod as u32, 3);
+            w.put(0, 2);
+        }
+    }
+    w.buf
+}
+
+/// One Matroska block = one access unit = the concatenated syncframes of one temporal frame.
+pub fn eac3_au(frames: &[Vec<u8>]) -> Vec<u8> {
+    frames.concat()
+}
+
+/// A_EAC3 track: 48 kHz, 6 channels, no CodecPrivate.
+pub fn eac3_track(number: u64, lang: &str) -> TrackSpec {
+    let mut t = TrackSpec::audio(number, "A_EAC3", vec![], 48000.0, 6);
+    t.language = Some(lang.into());
+    t
 }
