@@ -62,7 +62,7 @@ Measured on a laptop with headless Chrome writing to OPFS: a file of about 390 M
 ## Limitations
 
 - **No video transcoding.** Tracks that MP4 cannot carry in this form (VP8/VP9 video, DTS, TrueHD, PCM audio) are dropped. The only re-encoding is the Vorbis-to-AAC/Opus audio step described above (about 512 MB of compressed audio at most; larger tracks are skipped). If you need them, transcode with ffmpeg first, for example `ffmpeg -i in.mkv -c:v libx264 -c:a aac out.mp4`.
-- **E-AC-3 is supported for 6-block frames (the normal Dolby Digital Plus layout).** Streams with shorter blocks, laced E-AC-3, reduced sample rates and mixing-metadata-defined bsmod (bsmod is written as 0) are not handled, and the track is skipped with a warning.
+- **E-AC-3 is supported for 6-block frames (the normal Dolby Digital Plus layout).** Streams with shorter blocks, reduced sample rates and mixing-metadata-defined bsmod (bsmod is written as 0) are not handled, and the track is skipped with a warning.
 - **Dropped audio and video tracks are listed in a notice on the job card**, for example "Not included in the MP4: 1 audio track (PCM)." The same details are in the warnings list on the card.
 - **Only the first video track** is converted. Additional video tracks are skipped.
 - **Subtitles, attachments and chapters are dropped.**

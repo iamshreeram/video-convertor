@@ -796,7 +796,8 @@ fn prepare_eac3<S: Source>(t: &MkvTrack, info: &AudioInfo, src: &mut S) -> Resul
     } else {
         parsed.channels
     };
-    // Every unlaced sample was checked by the scanner (DESIGN.md rev 6); the first flaw wins.
+    // Every sample (unlaced, or each laced frame) was checked by the scanner (DESIGN.md rev 7);
+    // the first flaw wins.
     if let Some(reason) = t.eac3_flaw {
         return skip(reason);
     }

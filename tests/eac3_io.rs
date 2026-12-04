@@ -235,3 +235,140 @@ fn eac3_multi_audio_io_stays_close_to_aac() {
         aac.total.1
     );
 }
+
+const LACE_FRAMES: usize = 3;
+
+/// Xiph lacing of `frames` into one block.
+fn xiph_block(frames: &[Vec<u8>]) -> Vec<u8> {
+    let mut b = vec![(frames.len() - 1) as u8];
+    for f in &frames[..frames.len() - 1] {
+        let mut n = f.len();
+        while n >= 255 {
+            b.push(255);
+            n -= 255;
+        }
+        b.push(n as u8);
+    }
+    for f in frames {
+        b.extend_from_slice(f);
+    }
+    b
+}
+
+/// Like `synthetic`, but every audio block carries `LACE_FRAMES` Xiph-laced frames: the same
+/// audio frames and bytes, in one block every 96 ms.
+fn synthetic_laced(audio: Audio) -> Vec<u8> {
+    let langs = ["eng", "fra", "spa"];
+    let mut tracks = vec![TrackSpec::video(
+        1,
+        "V_MPEG4/ISO/AVC",
+        AVCC.to_vec(),
+        320,
+        240,
+    )];
+    for k in 0..AUDIO_TRACKS {
+        let number = 2 + k;
+        tracks.push(match audio {
+            Audio::Aac => TrackSpec::audio(number, "A_AAC", ASC_LC_48K_STEREO.to_vec(), 48000.0, 2),
+            Audio::Eac3 => eac3_track(number, langs[k as usize]),
+        });
+    }
+    let r0 = eac3_frame_bytes(&Eac3Opts {
+        len: AUDIO_BLOCK_LEN,
+        ..Default::default()
+    });
+    let mut frames = Vec::new();
+    for i in 0..VIDEO_FRAMES {
+        frames.push(Frame::new(
+            1,
+            i as i64 * 33,
+            payload(1, i, VIDEO_FRAME_LEN),
+            i % 30 == 0,
+        ));
+    }
+    for k in 0..AUDIO_TRACKS {
+        let track = 2 + k;
+        for b in 0..AUDIO_BLOCKS / LACE_FRAMES {
+            let parts: Vec<Vec<u8>> = (0..LACE_FRAMES)
+                .map(|j| {
+                    let i = b * LACE_FRAMES + j;
+                    match audio {
+                        Audio::Aac => payload(track as u8, i, AUDIO_BLOCK_LEN),
+                        Audio::Eac3 => eac3_au(std::slice::from_ref(&r0)),
+                    }
+                })
+                .collect();
+            let mut f = Frame::new(track, b as i64 * 96, xiph_block(&parts), true);
+            f.lace = true;
+            f.lace_kind = 1;
+            frames.push(f);
+        }
+    }
+    frames.sort_by_key(|f| (f.pts_ms, f.track));
+    build_mkv(
+        &tracks,
+        &frames,
+        &MkvOpts {
+            frames_per_cluster: 16,
+            duration_ms: 99_000.0,
+            ..Default::default()
+        },
+    )
+}
+
+/// Same limits as `eac3_multi_audio_io_stays_close_to_aac`, with the audio tracks Xiph-laced
+/// (3 frames per block) in both the AAC and the E-AC-3 variant.
+#[test]
+fn eac3_laced_io_stays_close_to_aac() {
+    let aac_file = synthetic_laced(Audio::Aac);
+    let eac3_file = synthetic_laced(Audio::Eac3);
+    assert!(
+        aac_file.len() >= 40 << 20 && eac3_file.len() >= 40 << 20,
+        "fixture must be >= 40 MB so the read windows matter: aac {} eac3 {}",
+        aac_file.len(),
+        eac3_file.len()
+    );
+
+    let aac = run(&aac_file);
+    let eac3 = run(&eac3_file);
+    print_run("AAC laced  ", &aac);
+    print_run("EAC-3 laced", &eac3);
+
+    assert_eq!(aac.entries.len(), 4, "AAC output tracks: {:?}", aac.entries);
+    assert_eq!(
+        aac.entries.iter().filter(|e| *e == "mp4a").count(),
+        3,
+        "AAC output: {:?}",
+        aac.entries
+    );
+    assert_eq!(
+        eac3.entries.len(),
+        4,
+        "E-AC-3 laced output tracks: {:?}",
+        eac3.entries
+    );
+    assert_eq!(
+        eac3.entries.iter().filter(|e| *e == "ec-3").count(),
+        3,
+        "E-AC-3 laced output: {:?}",
+        eac3.entries
+    );
+
+    let byte_ratio = eac3.total.0 as f64 / aac.total.0 as f64;
+    let call_ratio = eac3.total.1 as f64 / aac.total.1 as f64;
+    eprintln!(
+        "laced ratios E-AC-3/AAC: bytes {byte_ratio:.2}x (limit {MAX_BYTE_RATIO}), calls {call_ratio:.2}x (limit {MAX_CALL_RATIO})"
+    );
+    assert!(
+        byte_ratio <= MAX_BYTE_RATIO,
+        "laced E-AC-3 reads {byte_ratio:.2}x the bytes of laced AAC ({} vs {}); limit {MAX_BYTE_RATIO}x",
+        eac3.total.0,
+        aac.total.0
+    );
+    assert!(
+        call_ratio <= MAX_CALL_RATIO,
+        "laced E-AC-3 makes {call_ratio:.2}x the read calls of laced AAC ({} vs {}); limit {MAX_CALL_RATIO}x",
+        eac3.total.1,
+        aac.total.1
+    );
+}

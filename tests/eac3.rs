@@ -465,61 +465,231 @@ fn xiph_lace(frames: &[Vec<u8>]) -> Vec<u8> {
     b
 }
 
-#[test]
-fn eac3_laced_without_duration_is_skipped_as_laced() {
-    let mut laced = Frame::new(2, 0, xiph_lace(&[r0(), r0()]), true);
-    laced.lace = true;
-    laced.lace_kind = 1;
-    let frames = vec![video_frame(), laced];
-    let (mp4, rep) = ok_convert(&build_mkv(
-        &[avc_track(), eac3_track(2, "eng")],
-        &frames,
-        &MkvOpts::default(),
-    ));
-    assert_eq!(mp4.tracks.len(), 1, "E-AC-3 absent, video kept");
+// SPEC CHANGE (DESIGN rev 7): real MKVs lace E-AC-3; previously asserted skip.
+/// One laced E-AC-3 block on track `number`; `kind` is the lacing type (1 Xiph, 2 fixed, 3 EBML).
+fn laced_eac3(number: u64, pts_ms: i64, frames: &[Vec<u8>], kind: u8) -> Frame {
+    let data = match kind {
+        1 => xiph_lace(frames),
+        2 => fixed_lace(frames),
+        _ => ebml_lace(frames),
+    };
+    let mut f = Frame::new(number, pts_ms, data, true);
+    f.lace = true;
+    f.lace_kind = kind;
+    f
+}
+
+/// Fixed-size lacing: count byte, then the frames (all of equal size).
+fn fixed_lace(frames: &[Vec<u8>]) -> Vec<u8> {
+    let mut b = vec![(frames.len() - 1) as u8];
+    for f in frames {
+        b.extend_from_slice(f);
+    }
+    b
+}
+
+/// EBML lacing: count byte, first size as unsigned vint, then signed vint size deltas.
+fn ebml_lace(frames: &[Vec<u8>]) -> Vec<u8> {
+    let mut b = vec![(frames.len() - 1) as u8];
+    b.extend(size_vint(frames[0].len() as u64));
+    for w in frames[..frames.len() - 1].windows(2) {
+        b.extend(signed_vint(w[1].len() as i64 - w[0].len() as i64));
+    }
+    for f in frames {
+        b.extend_from_slice(f);
+    }
+    b
+}
+
+fn signed_vint(d: i64) -> Vec<u8> {
+    for len in 1..=8usize {
+        let bias = (1i64 << (7 * len - 1)) - 1;
+        if (-bias..=bias).contains(&d) {
+            let v = ((d + bias) as u64) | (1u64 << (7 * len));
+            return v.to_be_bytes()[8 - len..].to_vec();
+        }
+    }
+    panic!("delta too large")
+}
+
+/// Video plus `audio` frames on `tracks`; probe and convert must agree. Returns the output.
+fn convert_with_video(tracks: Vec<TrackSpec>, audio: Vec<Frame>) -> (Mp4, ConvertReport) {
+    let mut all = vec![video_frame()];
+    all.extend(audio);
+    let mut specs = vec![avc_track()];
+    specs.extend(tracks);
+    let mkv = build_mkv(&specs, &all, &MkvOpts::default());
+    let (mp4, rep) = ok_convert(&mkv);
+    let p = probe(SliceSource(&mkv)).expect("probe");
+    assert_eq!(p.output_size, rep.output_size, "probe output size");
+    assert_eq!(p.warnings, rep.warnings, "probe warnings");
+    assert_eq!(p.tracks.len(), mp4.tracks.len(), "probe track count");
+    for (pt, mt) in p.tracks.iter().zip(&mp4.tracks) {
+        assert_eq!(pt.sample_count, mt.sizes.len() as u64, "probe sample count");
+    }
+    (mp4, rep)
+}
+
+/// Track 2 kept as `n` samples of 1536 samples each at 48 kHz, with the R0 dec3 box, and no
+/// warning about track 2.
+fn assert_kept_at_1536(mp4: &Mp4, rep: &ConvertReport, n: usize) {
+    let a = eac3_of(mp4);
+    assert_eq!(a.sizes.len(), n, "every laced frame is one sample");
+    assert_eq!(a.timescale, 48000);
+    assert_eq!(a.durations(), vec![1536; n]);
+    assert_eq!(dec3_of(mp4), vec![0x00, 0x50, 0x20, 0x0F, 0x00]);
     assert!(
-        rep.warnings
-            .contains(&"track 2 (A_EAC3) skipped: laced blocks are not supported".to_string()),
+        rep.warnings.iter().all(|w| !w.starts_with("track 2 (")),
         "{:?}",
         rep.warnings
+    );
+    assert_eq!(rep.audio_codecs, vec!["eac3"]);
+}
+
+// SPEC CHANGE (DESIGN rev 7): real MKVs lace E-AC-3; previously asserted skip.
+#[test]
+fn eac3_laced_xiph_with_default_duration_is_kept() {
+    let mut t = eac3_track(2, "eng");
+    t.default_duration_ns = Some(32_000_000);
+    let blocks: Vec<Frame> = (0..10i64)
+        .map(|b| laced_eac3(2, b * 96, &[r0(), r0(), r0()], 1))
+        .collect();
+    let (mp4, rep) = convert_with_video(vec![t], blocks);
+    assert_kept_at_1536(&mp4, &rep, 30);
+}
+
+// SPEC CHANGE (DESIGN rev 7): real MKVs lace E-AC-3; previously asserted skip.
+#[test]
+fn eac3_laced_ebml_and_fixed_are_kept() {
+    // Fixed-size lacing needs equal frame sizes; EBML also gets sizes that differ (40, 42, 40).
+    let equal = vec![r0(), r0(), r0()];
+    let varied = vec![
+        r0(),
+        eac3_frame_bytes(&Eac3Opts {
+            len: 42,
+            ..Default::default()
+        }),
+        r0(),
+    ];
+    for (kind, frames) in [(2u8, equal), (3u8, varied)] {
+        let mut t = eac3_track(2, "eng");
+        t.default_duration_ns = Some(32_000_000);
+        let blocks: Vec<Frame> = (0..10i64)
+            .map(|b| laced_eac3(2, b * 96, &frames, kind))
+            .collect();
+        let (mp4, rep) = convert_with_video(vec![t], blocks);
+        assert_kept_at_1536(&mp4, &rep, 30);
+    }
+}
+
+// SPEC CHANGE (DESIGN rev 7): real MKVs lace E-AC-3; previously asserted skip.
+#[test]
+fn eac3_laced_with_block_duration_is_kept() {
+    let blocks: Vec<Frame> = (0..10i64)
+        .map(|b| {
+            let mut f = laced_eac3(2, b * 96, &[r0(), r0(), r0()], 1);
+            f.group = true;
+            f.duration_ms = Some(96);
+            f
+        })
+        .collect();
+    let (mp4, rep) = convert_with_video(vec![eac3_track(2, "eng")], blocks);
+    assert_kept_at_1536(&mp4, &rep, 30);
+}
+
+// SPEC CHANGE (DESIGN rev 7): real MKVs lace E-AC-3; previously asserted skip.
+#[test]
+fn eac3_laced_without_any_duration_uses_fixed_frame_length() {
+    let blocks: Vec<Frame> = (0..10i64)
+        .map(|b| laced_eac3(2, b * 96, &[r0(), r0(), r0()], 1))
+        .collect();
+    let (mp4, rep) = convert_with_video(vec![eac3_track(2, "eng")], blocks);
+    assert_kept_at_1536(&mp4, &rep, 30);
+}
+
+/// One laced E-AC-3 block (track 2) beside an AAC track (3): track 2 must be skipped with exactly
+/// `reason`, video and AAC kept.
+fn expect_laced_eac3_skip(block: Frame, reason: &str) {
+    let mut t = eac3_track(2, "eng");
+    t.default_duration_ns = Some(32_000_000);
+    let mut audio = vec![block];
+    audio.extend((0..3i64).map(|i| Frame::new(3, i * 21, payload(3, i as usize, 64), true)));
+    let (mp4, rep) = convert_with_video(vec![t, aac_track_numbered(3)], audio);
+    let want = format!("track 2 (A_EAC3) skipped: {reason}");
+    assert!(
+        rep.warnings.contains(&want),
+        "want {want:?}, got {:?}",
+        rep.warnings
+    );
+    assert_eq!(
+        mp4.tracks
+            .iter()
+            .map(|t| t.entry_type.as_str())
+            .collect::<Vec<_>>(),
+        vec!["avc1", "mp4a"],
+        "E-AC-3 absent, video and AAC kept"
     );
 }
 
-/// A laced E-AC-3 block that carries a BlockDuration, so the lacing code could expand it into
-/// samples. It must still be skipped as laced; the AAC track next to it is kept.
+// SPEC CHANGE (DESIGN rev 7): real MKVs lace E-AC-3; previously asserted skip.
 #[test]
-fn eac3_laced_with_block_durations_is_skipped() {
-    let mut laced = Frame::new(2, 0, xiph_lace(&[r0(), r0()]), true);
-    laced.lace = true;
-    laced.lace_kind = 1;
-    laced.group = true;
-    laced.duration_ms = Some(64);
-    let mut frames = vec![video_frame(), laced];
-    for i in 0..3 {
-        frames.push(Frame::new(3, i * 21, payload(3, i as usize, 100), true));
+fn eac3_laced_bad_frame_inside_block_skips_track() {
+    let mut bad_sync = r0();
+    bad_sync[0] = 0x0C;
+    expect_laced_eac3_skip(laced_eac3(2, 0, &[r0(), bad_sync], 1), SYNC_LOST);
+    let fewer_blocks = eac3_frame_bytes(&Eac3Opts {
+        numblkscod: 0,
+        ..Default::default()
+    });
+    expect_laced_eac3_skip(laced_eac3(2, 0, &[r0(), fewer_blocks], 1), FEWER_THAN_SIX);
+}
+
+// SPEC CHANGE (DESIGN rev 7): real MKVs lace E-AC-3; previously asserted skip.
+#[test]
+fn eac3_laced_multi_audio_three_tracks_kept() {
+    let mut tracks = Vec::new();
+    let mut audio = Vec::new();
+    for (n, lang) in [(2u64, "eng"), (3, "fra"), (4, "deu")] {
+        let mut t = eac3_track(n, lang);
+        t.default_duration_ns = Some(32_000_000);
+        tracks.push(t);
+        audio.extend((0..10i64).map(|b| laced_eac3(n, b * 96, &[r0(), r0(), r0()], 1)));
     }
-    let aac = TrackSpec::audio(3, "A_AAC", ASC_LC_48K_STEREO.to_vec(), 48000.0, 2);
-    let (mp4, rep) = ok_convert(&build_mkv(
-        &[avc_track(), eac3_track(2, "eng"), aac],
-        &frames,
-        &MkvOpts::default(),
-    ));
+    audio.sort_by_key(|f| (f.pts_ms, f.track));
+    let (mp4, rep) = convert_with_video(tracks, audio);
+    assert_eq!(
+        mp4.tracks.iter().map(|t| t.id).collect::<Vec<_>>(),
+        vec![1, 2, 3, 4]
+    );
+    for t in &mp4.tracks[1..] {
+        assert_eq!(t.entry_type, "ec-3");
+        assert_eq!(t.sizes.len(), 30, "every laced frame kept");
+        assert_eq!(t.durations(), vec![1536; 30]);
+    }
+    assert_eq!(
+        mp4.tracks[1..]
+            .iter()
+            .map(|t| t.language.as_str())
+            .collect::<Vec<_>>(),
+        vec!["eng", "fra", "deu"]
+    );
+    assert_eq!(alt_groups(&mp4), vec![0, 1, 1, 1]);
     assert!(
-        rep.warnings
-            .contains(&"track 2 (A_EAC3) skipped: laced blocks are not supported".to_string()),
+        rep.warnings.iter().all(|w| !w.contains("A_EAC3")),
         "{:?}",
         rep.warnings
     );
-    assert!(mp4.tracks.iter().all(|t| t.entry_type != "ec-3"));
-    assert!(
-        mp4.tracks.iter().any(|t| t.entry_type == "avc1"),
-        "video kept"
-    );
-    assert!(
-        mp4.tracks.iter().any(|t| t.entry_type == "mp4a"),
-        "AAC kept"
-    );
-    assert_eq!(mp4.tracks.len(), 2);
+    assert_eq!(rep.audio_codecs, vec!["eac3"; 3]);
+}
+
+// Unchanged behaviour: a malformed lace header is still skipped as laced.
+#[test]
+fn eac3_laced_malformed_lace_header_still_skipped_as_laced() {
+    // Xiph count byte says 3 frames, but the size of frame 1 never ends (0xFF, then end of block).
+    let mut block = Frame::new(2, 0, vec![0x02, 0xFF], true);
+    block.lace = true;
+    block.lace_kind = 1;
+    expect_laced_eac3_skip(block, "laced blocks are not supported");
 }
 
 // ---------------------------------------------------------------- 7. timing (DESIGN rev 4)

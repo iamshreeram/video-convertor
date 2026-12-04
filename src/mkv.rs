@@ -494,8 +494,8 @@ impl Draft {
     }
 }
 
-/// Lead check of an unlaced E-AC-3 block (DESIGN.md rev 6). Reads the first `min(6, payload)`
-/// payload bytes right after the block header, which the scanner's buffered window normally
+/// Lead check of an E-AC-3 block or of one laced frame (DESIGN.md rev 7). Reads the first
+/// `min(6, payload)` payload bytes at `offset`, which the scanner's buffered window normally
 /// already holds. A failed read is ignored: it never sets a flaw and never aborts the scan.
 fn eac3_lead_flaw<B: Source>(src: &mut B, offset: u64, payload: u64) -> Option<&'static str> {
     let mut lead = [0u8; 6];
@@ -954,6 +954,7 @@ impl Scanner {
             id if id.starts_with("A_AAC") => 1024.0,
             "A_MPEG/L3" | "A_MPEG/L2" => 1152.0,
             "A_AC3" => 1536.0,
+            "A_EAC3" => 1536.0,
             _ => return None,
         };
         let rate = t.audio.as_ref()?.sampling_frequency;
@@ -962,6 +963,23 @@ impl Scanner {
         }
         let ns = (samples * 1e9 / rate).round();
         (1.0..1e12).contains(&ns).then_some(ns as u64)
+    }
+
+    /// Sets the track's E-AC-3 flaw from the lead of each laced frame (first flaw wins).
+    /// Read failures are ignored, as for unlaced blocks.
+    fn check_laced_eac3<B: Source>(&mut self, src: &mut B, track: usize, frames: &[(u64, u32)]) {
+        let Some(t) = self.tracks.get_mut(track) else {
+            return;
+        };
+        if t.eac3_flaw.is_some() {
+            return;
+        }
+        for &(offset, size) in frames {
+            if let Some(reason) = eac3_lead_flaw(src, offset, u64::from(size)) {
+                t.eac3_flaw = Some(reason);
+                return;
+            }
+        }
     }
 
     /// Parses the lace header of an audio block. `None` means the block is malformed or uses a
@@ -1127,13 +1145,15 @@ impl Scanner {
                 .tracks
                 .get(track)
                 .is_some_and(|t| t.kind == TrackKind::Audio);
-            // E-AC-3 laces are never expanded: the track is skipped as laced (DESIGN rev 6).
             let is_eac3 = self
                 .tracks
                 .get(track)
                 .is_some_and(|t| t.codec_id == "A_EAC3");
-            if is_audio && !is_eac3 {
+            if is_audio {
                 if let Some(b) = Self::read_lace(src, track, data, size, hdr, pts_ns, flags)? {
+                    if is_eac3 {
+                        self.check_laced_eac3(src, track, &b.frames);
+                    }
                     return Ok(Some(b));
                 }
             }
