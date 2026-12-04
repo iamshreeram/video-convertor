@@ -530,13 +530,24 @@ fn write_trak(
     offsets: Offsets,
 ) -> Result<()> {
     let trak = w.open(b"trak")?;
-    write_tkhd(w, track)?;
+    // Audio tracks of a multi-audio file are alternates of one group (DESIGN section B).
+    let audio_tracks = plan
+        .tracks
+        .iter()
+        .filter(|t| t.kind == TrackKind::Audio)
+        .count();
+    let alternate_group = if track.kind == TrackKind::Audio && audio_tracks >= 2 {
+        1
+    } else {
+        0
+    };
+    write_tkhd(w, track, alternate_group)?;
     write_edts(w, track)?;
     write_mdia(w, plan, index, track, offsets)?;
     w.close(trak)
 }
 
-fn write_tkhd(w: &mut BoxBuf, track: &PlanTrack) -> Result<()> {
+fn write_tkhd(w: &mut BoxBuf, track: &PlanTrack, alternate_group: u16) -> Result<()> {
     let duration = track_duration(track)?;
     let tkhd = w.open(b"tkhd")?;
     if duration > u64::from(u32::MAX) {
@@ -556,7 +567,7 @@ fn write_tkhd(w: &mut BoxBuf, track: &PlanTrack) -> Result<()> {
     }
     w.zeros(8)?; // reserved
     w.put_u16(0)?; // layer
-    w.put_u16(0)?; // alternate_group
+    w.put_u16(alternate_group)?;
     let volume: u16 = if track.kind == TrackKind::Audio {
         0x0100
     } else {

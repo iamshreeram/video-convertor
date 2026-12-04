@@ -57,7 +57,7 @@ export function createDropzone({ accept = "", multiple = true, onFiles } = {}) {
     },
   });
 
-  const SUB_TEXT = "or browse \u2014 H.264 / H.265 / AV1 video with AAC, MP3, Opus, FLAC or AC-3 audio";
+  const SUB_TEXT = "or browse \u2014 H.264 / H.265 / AV1 video with AAC, MP3, Opus, FLAC, AC-3 or E-AC-3 audio";
   const subEl = h("p", { class: "dropzone__sub", dataset: { testid: "dropzone-sub" } }, SUB_TEXT);
 
   const browse = h(

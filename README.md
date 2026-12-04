@@ -36,7 +36,7 @@ Site: <https://iamshreeram.github.io/video-convertor/>
 | Kind  | Supported (copied into MP4)                                                                 | Skipped with a warning                                                                 | Not supported                              |
 |-------|---------------------------------------------------------------------------------------------|----------------------------------------------------------------------------------------|--------------------------------------------|
 | Video | H.264 (`avc1`), H.265/HEVC (`hvc1` when the parameter sets live only in the config, otherwise `hev1`), AV1 (`av01`) | VP8, VP9 video | Laced video blocks, content-encoded (compressed or encrypted) tracks |
-| Audio | AAC (`mp4a`), MP3 (`mp4a`), Opus (`Opus`), FLAC (`fLaC`), AC-3 (`ac-3`); laced blocks (Xiph, EBML, fixed-size lacing) | E-AC-3, DTS, TrueHD, PCM                                                               | Content-encoded tracks; laced blocks whose frame length cannot be determined |
+| Audio | AAC (`mp4a`), MP3 (`mp4a`), Opus (`Opus`), FLAC (`fLaC`), AC-3 (`ac-3`), E-AC-3 (`ec-3`, 6-block frames); laced blocks (Xiph, EBML, fixed-size lacing) | DTS, TrueHD, PCM                                                                       | Content-encoded tracks; laced blocks whose frame length cannot be determined |
 | Other | none                                                                                        | Subtitles, attachments, chapters                                                       | none                                       |
 
 A file with no supported track fails with an error that lists what was found.
@@ -61,10 +61,12 @@ Measured on a laptop with headless Chrome writing to OPFS: a file of about 390 M
 
 ## Limitations
 
-- **No video transcoding.** Tracks that MP4 cannot carry in this form (VP8/VP9 video, E-AC-3, DTS, TrueHD, PCM audio) are dropped. The only re-encoding is the Vorbis-to-AAC/Opus audio step described above (about 512 MB of compressed audio at most; larger tracks are skipped). If you need them, transcode with ffmpeg first, for example `ffmpeg -i in.mkv -c:v libx264 -c:a aac out.mp4`.
+- **No video transcoding.** Tracks that MP4 cannot carry in this form (VP8/VP9 video, DTS, TrueHD, PCM audio) are dropped. The only re-encoding is the Vorbis-to-AAC/Opus audio step described above (about 512 MB of compressed audio at most; larger tracks are skipped). If you need them, transcode with ffmpeg first, for example `ffmpeg -i in.mkv -c:v libx264 -c:a aac out.mp4`.
+- **E-AC-3 is supported for 6-block frames (the normal Dolby Digital Plus layout).** Streams with shorter blocks, laced E-AC-3, reduced sample rates and mixing-metadata-defined bsmod (bsmod is written as 0) are not handled, and the track is skipped with a warning.
+- **Dropped audio and video tracks are listed in a notice on the job card**, for example "Not included in the MP4: 1 audio track (PCM)." The same details are in the warnings list on the card.
 - **Only the first video track** is converted. Additional video tracks are skipped.
 - **Subtitles, attachments and chapters are dropped.**
-- **Playback depends on the browser.** The MP4 is valid, but not every browser can decode every codec inside MP4. AC-3, HEVC and AV1 in particular may not play in some browsers, even though the file itself is correct.
+- **Playback depends on the browser.** The MP4 is valid, but not every browser can decode every codec inside MP4. AC-3, E-AC-3, HEVC and AV1 in particular may not play in some browsers, even though the file itself is correct.
 - **Faststart layout.** The `moov` box is written before the media data, so playback can begin before the file is fully downloaded.
 
 ## How it works
@@ -226,7 +228,7 @@ The site is then live at <https://iamshreeram.github.io/video-convertor/>.
 - **"no supported tracks"**: the file has no video or audio track in one of the supported codecs (see the table above). Transcode it with ffmpeg first.
 - **"Not enough memory to hold this file"**: the browser has no OPFS and the output would exceed the 1.5 GiB in-memory budget. Download or remove finished files, or use a browser with OPFS support.
 - **"The browser refused to save the converted file"** (code `OUTPUT_REJECTED`): the browser's private storage accepted fewer bytes than were written. The cause is not known (it is not necessarily a full disk). Use **Save to a file…** on the card, which bypasses that storage, and copy the diagnostics from the card if you report it.
-- **Download works but the video does not play**: the MP4 is valid, but the browser may not decode that codec inside MP4 (AC-3, HEVC and AV1 are the usual cases). Try another browser, or transcode with ffmpeg.
+- **Download works but the video does not play**: the MP4 is valid, but the browser may not decode that codec inside MP4 (AC-3, E-AC-3, HEVC and AV1 are the usual cases). Try another browser, or transcode with ffmpeg.
 - **CI fails at "Check shipped files for external URLs"**: a shipped file contains an `http(s)://` address. Remove it or load the resource from the same origin. The job prints the offending files.
 - **CI fails at "Commit built site to gh-pages"** with a permission error: set Workflow permissions to Read and write (see setup above).
 

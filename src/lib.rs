@@ -3,6 +3,7 @@
 
 mod codec;
 pub mod convert;
+mod eac3;
 mod ebml;
 pub mod error;
 #[cfg(any(test, target_arch = "wasm32"))]
