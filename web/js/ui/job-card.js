@@ -45,6 +45,7 @@ const STATE_INFO = {
   done: { label: "Done", tone: "success", iconName: "check", stage: "Finished", progressLabel: "Converting" },
   error: { label: "Failed", tone: "danger", iconName: "alert", stage: "Stopped with an error", progressLabel: "Converting" },
   cancelled: { label: "Cancelled", tone: "muted", iconName: "x", stage: "Cancelled", progressLabel: "Converting" },
+  ready: { label: "Ready", tone: "neutral", iconName: "file", stage: "Ready to convert", progressLabel: "Ready" },
 };
 
 const CODEC_LABELS = {
@@ -151,11 +152,11 @@ function safeUrl(url) {
 /**
  * @param {object} job
  * @param {{onCancel?: (id: string) => void, onRemove?: (id: string) => void,
- *   onSaveToFile?: (id: string) => void}} handlers `onSaveToFile` is only passed when the browser
+ *   onSaveToFile?: (id: string) => void, onSaveAs?: (id: string) => void}} handlers `onSaveToFile` is only passed when the browser
  *   can let the user pick a file; a failed job whose error it can get around then shows a button.
  * @returns {{el: HTMLElement, update: (job: object) => void, focusPrimary: () => void, destroy: () => void}}
  */
-export function createJobCard(job, { onCancel, onRemove, onSaveToFile } = {}) {
+export function createJobCard(job, { onCancel, onRemove, onSaveToFile, onSaveAs } = {}) {
   let currentId = job && job.id !== undefined ? String(job.id) : "";
   let base = "queued";
   let previewOpen = false;
@@ -179,6 +180,8 @@ export function createJobCard(job, { onCancel, onRemove, onSaveToFile } = {}) {
   const sizeEl = h("span", { class: "job__size", dataset: { testid: "job-size" } });
   const chip = h("span", { class: "chip chip--neutral", dataset: { testid: "job-state" } });
   const stageEl = h("p", { class: "job__stage", dataset: { testid: "job-stage" } });
+  // Ready cards only: where the converted file will be saved. Text node, polite (no aria-live).
+  const outputNameEl = h("p", { class: "job__output-name", dataset: { testid: "job-output-name" } });
 
   const barEl = h("div", { class: "progress__bar" });
   const progressEl = h(
@@ -308,6 +311,7 @@ export function createJobCard(job, { onCancel, onRemove, onSaveToFile } = {}) {
       chip,
     ),
     stageEl,
+    outputNameEl,
     progressEl,
     metersEl,
     metaEl,
@@ -369,7 +373,8 @@ export function createJobCard(job, { onCancel, onRemove, onSaveToFile } = {}) {
    */
   function renderActions(name, url) {
     const offerSave = base === "error" && typeof onSaveToFile === "function" && offersSaveToFile(currentCode);
-    const key = `${base}|${name}|${url || ""}|${offerSave ? "save" : ""}`;
+    const offerSaveAs = base === "ready" && typeof onSaveAs === "function";
+    const key = `${base}|${name}|${url || ""}|${offerSave ? "save" : ""}|${offerSaveAs ? "saveas" : ""}`;
     if (key === actionsKey) return;
     actionsKey = key;
     previewToggle = null;
@@ -426,6 +431,26 @@ export function createJobCard(job, { onCancel, onRemove, onSaveToFile } = {}) {
         ),
       );
     }
+    if (offerSaveAs) {
+      buttons.push(
+        h(
+          "button",
+          {
+            class: "btn btn--secondary btn--sm",
+            dataset: { testid: "job-save-as" },
+            attrs: { type: "button", "aria-label": `Save ${name} as\u2026` },
+            on: {
+              click: () => {
+                // Synchronous on purpose: the save picker needs this click's user activation.
+                if (typeof onSaveAs === "function") onSaveAs(currentId);
+              },
+            },
+          },
+          icon("download", { size: 16 }),
+          "Save as\u2026",
+        ),
+      );
+    }
     if (base === "queued" || base === "analyzing" || base === "converting") {
       buttons.push(
         h(
@@ -463,7 +488,29 @@ export function createJobCard(job, { onCancel, onRemove, onSaveToFile } = {}) {
         ),
       );
     }
+    // Focus preservation: remember a focused action before the rebuild, then restore it.
+    // Focus that was elsewhere is never moved.
+    const focused = document.activeElement;
+    const focusWasInside = actionsEl.contains(focused);
+    const focusedTestid = focusWasInside && typeof focused.getAttribute === "function"
+      ? focused.getAttribute("data-testid") || ""
+      : "";
     actionsEl.replaceChildren(...buttons);
+    if (focusWasInside) restoreActionFocus(focusedTestid);
+  }
+
+  /**
+   * After a rebuild: the control with the same testid if it still exists and is enabled,
+   * otherwise the first enabled action in the focusPrimary order.
+   * @param {string} testid
+   */
+  function restoreActionFocus(testid) {
+    const same = testid ? actionsEl.querySelector(`[data-testid="${testid}"]`) : null;
+    if (same && !same.disabled && typeof same.focus === "function") {
+      same.focus();
+      return;
+    }
+    focusInOrder(primaryOrder());
   }
 
   // ---- extras (warnings, error, preview) ---------------------------------
@@ -481,7 +528,7 @@ export function createJobCard(job, { onCancel, onRemove, onSaveToFile } = {}) {
    * @param {object} job
    */
   function renderProgress(job) {
-    const hideBar = base === "error" || base === "cancelled";
+    const hideBar = base === "error" || base === "cancelled" || base === "ready";
     setHidden(progressEl, hideBar);
 
     let fraction = null;
@@ -524,7 +571,7 @@ export function createJobCard(job, { onCancel, onRemove, onSaveToFile } = {}) {
     } else {
       setHidden(etaEl, true);
     }
-    if (isNum(job.elapsedMs) && job.elapsedMs >= 0 && base !== "queued") {
+    if (isNum(job.elapsedMs) && job.elapsedMs >= 0 && base !== "queued" && base !== "ready") {
       setHidden(elapsedEl, false);
       setText(elapsedEl, `Elapsed ${formatDuration(job.elapsedMs)}`);
     } else {
@@ -554,7 +601,8 @@ export function createJobCard(job, { onCancel, onRemove, onSaveToFile } = {}) {
     base = Object.prototype.hasOwnProperty.call(STATE_INFO, job.state) ? job.state : "queued";
     const shown = displayState(job);
     const info = STATE_INFO[shown];
-    const analysis = job.analysis && typeof job.analysis === "object" ? job.analysis : null;
+    // A ready card shows no analysis facts (tracks, duration, output estimate, warnings) yet.
+    const analysis = base !== "ready" && job.analysis && typeof job.analysis === "object" ? job.analysis : null;
     const result = job.result && typeof job.result === "object" ? job.result : null;
     const url = result ? safeUrl(result.url) : null;
     savedName = result && result.saved === true && typeof result.savedName === "string" ? result.savedName : "";
@@ -587,6 +635,10 @@ export function createJobCard(job, { onCancel, onRemove, onSaveToFile } = {}) {
       stageText = `${info.stage.replace(/\u2026$/, "")} \u2014 ${Math.round(Math.min(1, job.scanProgress) * 100)}%`;
     }
     setText(stageEl, stageText);
+
+    const outputName = base === "ready" && typeof job.outputName === "string" ? job.outputName : "";
+    setHidden(outputNameEl, !outputName);
+    if (outputName) setText(outputNameEl, `Will be saved as ${outputName}`);
 
     // Preview is only valid for the same finished file.
     if (previewOpen && (base !== "done" || url !== previewUrl)) closePreview();
@@ -680,12 +732,17 @@ export function createJobCard(job, { onCancel, onRemove, onSaveToFile } = {}) {
     syncExtras();
   }
 
-  /** Moves focus to the most relevant action: Download, Cancel or Remove. */
-  function focusPrimary() {
-    const order = base === "done" ? ["job-download", "job-remove"]
-      : base === "error" ? ["job-save-to-file", "job-remove"]
-      : base === "queued" || base === "analyzing" || base === "converting" ? ["job-cancel"]
-        : ["job-remove"];
+  /** @returns {string[]} testids of the actions in priority order for the current state */
+  function primaryOrder() {
+    if (base === "done") return ["job-download", "job-remove"];
+    if (base === "error") return ["job-save-to-file", "job-remove"];
+    if (base === "ready") return ["job-save-as", "job-remove"];
+    if (base === "queued" || base === "analyzing" || base === "converting") return ["job-cancel"];
+    return ["job-remove"];
+  }
+
+  /** @param {string[]} order testids; focuses the first existing focusable one, else the first enabled action */
+  function focusInOrder(order) {
     for (const testid of order) {
       const target = actionsEl.querySelector(`[data-testid="${testid}"]`);
       if (target && typeof target.focus === "function") {
@@ -695,6 +752,11 @@ export function createJobCard(job, { onCancel, onRemove, onSaveToFile } = {}) {
     }
     const first = actionsEl.querySelector("a[href], button:not([disabled])");
     if (first && typeof first.focus === "function") first.focus();
+  }
+
+  /** Moves focus to the most relevant action: Download, Save as, Cancel or Remove. */
+  function focusPrimary() {
+    focusInOrder(primaryOrder());
   }
 
   /** Releases the preview media and removes the card from the DOM. */

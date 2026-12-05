@@ -494,6 +494,7 @@
     ". meta meta"
     ". progress progress"
     ". stage stage"
+    ". output output"
     ". meters meters"
     ". dropped dropped"
     "extras extras extras"
@@ -553,6 +554,15 @@
   margin-top: 4px;
   color: var(--text-muted);
   font-size: 0.8125rem;
+}
+
+/* Ready cards: "Will be saved as <name>". Long names wrap instead of pushing the card wider. */
+.job__output-name {
+  grid-area: output;
+  margin: var(--space-1) 0 0;
+  color: var(--text-muted);
+  font-size: 0.8125rem;
+  overflow-wrap: anywhere;
 }
 
 .job__meters {
@@ -768,6 +778,7 @@
       "icon title meta status actions"
       ". progress progress progress progress"
       ". stage meters meters meters"
+      ". output output output output"
       ". dropped dropped dropped dropped"
       "extras extras extras extras extras";
   }
