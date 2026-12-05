@@ -68,6 +68,24 @@ async function removeIfEmpty(handle) {
 }
 
 /**
+ * Whether two handles point at the same file. An absent handle owns nothing, so it is never the
+ * same entry. A failed comparison between two present handles counts as the same entry, so nothing
+ * is deleted by mistake. Never rejects.
+ * @param {any} a
+ * @param {any} b
+ * @returns {Promise<boolean>}
+ */
+async function sameEntry(a, b) {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  try {
+    return await a.isSameEntry(b);
+  } catch {
+    return true;
+  }
+}
+
+/**
  * @param {unknown} result
  * @returns {void}
  */
@@ -338,7 +356,7 @@ export async function mount(container, ctx) {
 
       /** Creates this job's file in the chosen folder, unless a file was picked for it. */
       const prepareOutput = async () => {
-        const folder = destinationBar.state();
+        const folder = job.destination ?? destinationBar.state();
         if (outputHandle || folder.mode !== "folder") return;
         const created = await createOutputFile(folder.dir, mp4Name(file.name));
         outputHandle = created.handle;
@@ -402,7 +420,15 @@ export async function mount(container, ctx) {
     });
   }
 
-  const queue = createQueue({ run: runJob, onRemove: releaseJob, onDiscard: discardResult });
+  // Added files wait as "ready" until Start (autoStart: false). A job that never started and is
+  // cancelled or removed releases the empty file its Save-as dialog created (onAbandon).
+  const queue = createQueue({
+    run: runJob,
+    onRemove: releaseJob,
+    onDiscard: discardResult,
+    onAbandon: (job) => removeIfEmpty(job.outputHandle),
+    autoStart: false,
+  });
 
   // ---- UI handlers --------------------------------------------------------
   /** @param {string} id */
@@ -437,6 +463,73 @@ export async function mount(container, ctx) {
           }
         },
       );
+  }
+
+  /**
+   * Per-file "Save as…" on a ready job. The save dialog needs this click, so it is the first thing
+   * done here (the job lookup is synchronous and does not await). The job then ignores the
+   * folder/downloads choice and writes straight to the chosen file.
+   * @param {string} id
+   */
+  function handleSaveAs(id) {
+    const job = queue.jobs.find((j) => j.id === Number(id));
+    if (!job || job.state !== "ready" || typeof window.showSaveFilePicker !== "function") return;
+    const jobId = job.id;
+    const picked = window.showSaveFilePicker({
+      suggestedName: mp4Name(job.file && job.file.name),
+      types: [{ description: "MP4 video", accept: { "video/mp4": [".mp4"] } }],
+    });
+    picked.then(
+      (handle) => acceptSaveAs(jobId, handle),
+      (err) => {
+        // Closing the dialog is not an error: the previous selection stays.
+        if (err && err.name === "AbortError") return;
+        if (typeof ctx.showToast === "function") {
+          ctx.showToast("Couldn\u2019t open the save dialog. Try again.", { kind: "error" });
+        }
+      },
+    );
+  }
+
+  /**
+   * Applies a handle returned by a Save-as dialog (handle ownership protocol, DESIGN C2). Any
+   * handle this does not keep is removed only when it is empty.
+   * @param {number} jobId
+   * @param {any} handle FileSystemFileHandle
+   */
+  function acceptSaveAs(jobId, handle) {
+    const job = queue.jobs.find((j) => j.id === jobId);
+    if (!mounted) {
+      void removeIfEmpty(handle);
+      return;
+    }
+    if (!job || job.state !== "ready") {
+      // Started, cancelled or removed while the dialog was open: keep the file only when the job
+      // already owns that same entry.
+      const owner = job ? job.outputHandle : undefined;
+      sameEntry(owner, handle)
+        .then((same) => {
+          if (!same) return removeIfEmpty(handle);
+          return undefined;
+        })
+        .catch(() => {});
+      return;
+    }
+    const previous = job.outputHandle;
+    if (!queue.configure(jobId, { outputHandle: handle, outputName: handle.name })) {
+      void removeIfEmpty(handle);
+      return;
+    }
+    if (previous && previous !== handle) {
+      // The file this job used to point at is superseded: remove it if it is empty and not the
+      // entry that is still selected.
+      sameEntry(previous, handle)
+        .then((same) => {
+          if (!same) return removeIfEmpty(previous);
+          return undefined;
+        })
+        .catch(() => {});
+    }
   }
 
   /** Removes a card and moves focus to the next card, else to the dropzone. @param {string} id */
@@ -478,6 +571,7 @@ export async function mount(container, ctx) {
           onCancel: handleCancel,
           onRemove: handleRemove,
           onSaveToFile: canPickFile ? handleSaveToFile : undefined,
+          onSaveAs: canPickFile ? handleSaveAs : undefined,
         });
         cards.set(id, card);
         list.addCard(card.el, id);
@@ -493,13 +587,46 @@ export async function mount(container, ctx) {
       lastStates.delete(id);
     }
     list.setHasFinished(snapshot.some((job) => FINISHED.has(job.state)));
+    updateStart(snapshot);
+  }
+
+  /**
+   * Step 3. Gives every ready job a copy of the location chosen right now (later changes to the bar
+   * do not reach it), then queues them. Focus moves to the list heading only when the button had
+   * focus and is now disabled; otherwise focus is left alone.
+   */
+  function handleStart() {
+    const hadFocus = document.activeElement === startButton;
+    const snapshot = destinationBar.state();
+    const ready = queue.jobs.filter((job) => job.state === "ready");
+    if (ready.length === 0) return;
+    for (const job of ready) {
+      queue.configure(job.id, { destination: { ...snapshot } });
+    }
+    const started = queue.start();
+    announce(`Started ${started} file${started === 1 ? "" : "s"}.`);
+    if (hadFocus && startButton.disabled) list.focusHeading();
+  }
+
+  /**
+   * Keeps the Start label, the enabled state and the hint association in step with the queue. The
+   * element itself is never recreated, so focus is kept.
+   * @param {object[]} snapshot
+   */
+  function updateStart(snapshot) {
+    const readyCount = snapshot.filter((job) => job.state === "ready").length;
+    const label = readyCount > 1 ? `Start conversion (${readyCount} files)` : "Start conversion";
+    if (startButton.textContent !== label) startButton.textContent = label;
+    startButton.disabled = readyCount === 0;
+    if (readyCount === 0) startButton.setAttribute("aria-describedby", startHintId);
+    else startButton.removeAttribute("aria-describedby");
   }
 
   // ---- view -----------------------------------------------------------------
   const destinationBar = createDestinationBar({
     storage: window.localStorage,
+    canSaveAs: canPickFile,
     onChange: (state) => {
-      applyDestination(state);
       publishStorage();
       announce(
         state.mode === "folder"
@@ -512,22 +639,33 @@ export async function mount(container, ctx) {
     },
   });
 
-  /** Files can only be added once the user has said where they go. @param {{mode: string}} state */
-  function applyDestination(state) {
-    dropzone.setDisabled(state.mode === "unset", "Choose where to save the converted files above first");
-  }
-
   const dropzone = createDropzone({
     accept: ACCEPT,
     multiple: true,
     onFiles: (files) => {
       for (const file of files) queue.add(file);
-      announce(`Added ${files.length} file${files.length === 1 ? "" : "s"}`);
+      const count = files.length;
+      announce(`Added ${count} file${count === 1 ? "" : "s"}. Choose where to save, then press Start.`);
     },
   });
 
+  const startHintId = uid("start-hint-");
+  const startButton = h(
+    "button",
+    {
+      class: "btn btn--primary",
+      dataset: { testid: "start-conversion" },
+      attrs: { type: "button" },
+      on: { click: handleStart },
+    },
+    "Start conversion",
+  );
+  const startHint = h("span", { class: "sr-only", attrs: { id: startHintId } }, "Add files to start");
+  const startControl = h("span", {}, startButton, startHint);
+
   const list = createJobList({
     stepNumber: 3,
+    startControl,
     onClearFinished: () => {
       queue.clearFinished();
       const active = document.activeElement;
@@ -569,7 +707,7 @@ export async function mount(container, ctx) {
     ),
   );
 
-  /** A titled section of the workflow: 1 Save location, 2 Add files (3 is the conversion list). */
+  /** A titled section of the workflow: 1 Add files, 2 Choose where to save (3 is the conversion list). */
   function step(number, title, ...children) {
     const titleId = uid("step-title-");
     return h(
@@ -590,14 +728,14 @@ export async function mount(container, ctx) {
     { class: "tool", dataset: { testid: "tool-mkv-to-mp4" } },
     head,
     callout,
-    step(1, "Save location", destinationBar.el),
-    step(2, "Add files", dropzone.el),
+    step(1, "Add files", dropzone.el),
+    step(2, "Choose where to save", destinationBar.el),
     list.el,
   );
-  applyDestination(destinationBar.state());
   container.replaceChildren(root);
 
   const unsubscribe = queue.subscribe(render);
+  updateStart(queue.jobs);
 
   const onBeforeUnload = (event) => {
     if (!queue.jobs.some((job) => BUSY.has(job.state))) return;

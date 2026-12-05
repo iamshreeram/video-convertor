@@ -17,9 +17,23 @@ function errorMessage(err) {
 }
 
 /**
- * @param {{run: Function, onRemove?: Function, onDiscard?: Function}} options
- *   run(job, ctx) -> Promise; onRemove(job) once per removal; onDiscard(job, result)
- *   for results that arrive after cancellation.
+ * Job states. "ready" = added while autoStart is false, waiting for start().
+ * "queued" = waiting for its turn; "analyzing"/"converting"/other runner-set
+ * states = running; "done" | "error" | "cancelled" = terminal.
+ * @typedef {"ready" | "queued" | "analyzing" | "converting" | "done" | "error" | "cancelled" | string} JobState
+ */
+
+/**
+ * @param {object} [options]
+ * @param {Function} [options.run] run(job, ctx) -> Promise.
+ * @param {Function} [options.onRemove] onRemove(job) once per removal of a job that
+ *   has started or finished (queued/ready removals are silent).
+ * @param {Function} [options.onDiscard] onDiscard(job, result) for results that arrive
+ *   after cancellation.
+ * @param {Function} [options.onAbandon] onAbandon(job) at most once per job that never
+ *   started and is cancelled or removed while ready or queued. Called synchronously
+ *   before the notify of that change; exceptions are swallowed.
+ * @param {boolean} [options.autoStart=true] false: added jobs are "ready" and wait for start().
  */
 export function createQueue(options = {}) {
   const opts = options && typeof options === "object" ? options : {};
@@ -29,8 +43,10 @@ export function createQueue(options = {}) {
       : () => Promise.reject(new Error("no runner configured"));
   const onRemove = typeof opts.onRemove === "function" ? opts.onRemove : null;
   const onDiscard = typeof opts.onDiscard === "function" ? opts.onDiscard : null;
+  const onAbandon = typeof opts.onAbandon === "function" ? opts.onAbandon : null;
+  const autoStart = opts.autoStart !== false;
 
-  /** @type {Array<{job: object, settled: boolean, cancelled: boolean, cancelRan: boolean, cancelFns: Function[]}>} */
+  /** @type {Array<{job: object, settled: boolean, cancelled: boolean, cancelRan: boolean, cancelFns: Function[], started: boolean, abandoned: boolean}>} */
   let records = [];
   const subscribers = new Set();
   let nextId = 1;
@@ -56,6 +72,13 @@ export function createQueue(options = {}) {
   const drop = (rec) => {
     records = records.filter((r) => r !== rec);
   };
+
+  /** onAbandon for a job that never started; at most once per job. */
+  function abandon(rec) {
+    if (rec.started || rec.abandoned) return;
+    rec.abandoned = true;
+    if (onAbandon) safeCall(onAbandon, rec.job);
+  }
 
   function pump() {
     if (current) return;
@@ -97,6 +120,7 @@ export function createQueue(options = {}) {
 
   function start(rec) {
     current = rec;
+    rec.started = true;
     rec.job.state = "analyzing";
     notify();
     let pending;
@@ -149,11 +173,49 @@ export function createQueue(options = {}) {
      * @param {unknown} file
      */
     add(file) {
-      const job = { id: nextId++, file, state: "queued", error: null, result: null };
-      records.push({ job, settled: false, cancelled: false, cancelRan: false, cancelFns: [] });
+      const state = autoStart ? "queued" : "ready";
+      const job = { id: nextId++, file, state, error: null, result: null };
+      records.push({
+        job,
+        settled: false,
+        cancelled: false,
+        cancelRan: false,
+        cancelFns: [],
+        started: false,
+        abandoned: false,
+      });
+      notify();
+      if (autoStart) schedulePump();
+      return { ...job };
+    },
+
+    /**
+     * Moves every "ready" job to "queued" in queue order, notifies once, then schedules the pump.
+     * @returns {number} how many jobs were moved (0 when none were ready)
+     */
+    start() {
+      const moved = records.filter((r) => r.job.state === "ready");
+      if (moved.length === 0) return 0;
+      for (const rec of moved) rec.job.state = "queued";
       notify();
       schedulePump();
-      return { ...job };
+      return moved.length;
+    },
+
+    /**
+     * Copies the non-reserved keys of `patch` onto a "ready" job. One notify.
+     * @param {number} id
+     * @param {object} patch
+     * @returns {boolean} false for unknown ids, jobs not in "ready", or non-object patches
+     */
+    configure(id, patch) {
+      const rec = find(id);
+      if (!rec || rec.job.state !== "ready" || !patch || typeof patch !== "object") return false;
+      for (const key of Object.keys(patch)) {
+        if (!RESERVED.has(key)) rec.job[key] = patch[key];
+      }
+      notify();
+      return true;
     },
 
     /** Fresh array of the live job objects, in queue order. */
@@ -203,22 +265,26 @@ export function createQueue(options = {}) {
       return true;
     },
 
-    /** Cancels a queued or running job; no-op for finished or unknown ids. */
+    /** Cancels a ready, queued or running job; no-op for finished or unknown ids. */
     cancel(id) {
       const rec = find(id);
       if (!rec || rec.cancelled || TERMINAL.has(rec.job.state)) return;
       if (current === rec) {
         cancelRunning(rec);
         schedulePump();
-      } else if (rec.job.state === "queued") {
+      } else if (rec.job.state === "queued" || rec.job.state === "ready") {
         rec.cancelled = true;
         rec.settled = true;
         rec.job.state = "cancelled";
+        abandon(rec);
         notify();
       }
     },
 
-    /** Removes a job: running jobs are cancelled first; queued jobs are dropped silently. */
+    /**
+     * Removes a job: running jobs are cancelled first; ready and queued jobs are dropped
+     * silently (onAbandon instead of onRemove if they never started).
+     */
     remove(id) {
       const rec = find(id);
       if (!rec) return;
@@ -230,7 +296,8 @@ export function createQueue(options = {}) {
         schedulePump();
         return;
       }
-      if (rec.job.state === "queued") {
+      if (rec.job.state === "queued" || rec.job.state === "ready") {
+        abandon(rec);
         drop(rec);
         notify();
         return;

@@ -532,11 +532,28 @@ async function addFiles(page, paths) {
   return names;
 }
 
-// Adds one file as the newest card and waits for done or error. The new card is
+// Clicks "Start conversion" once it is enabled (it is enabled while at least one card is ready).
+// Start converts every ready card; files added later wait for the next Start (DESIGN rev 4).
+async function startConversion(page, timeout = 15000) {
+  const button = page.locator(testid("start-conversion"));
+  await button.waitFor({ state: "attached", timeout });
+  await page.waitForFunction(
+    () => {
+      const start = document.querySelector('[data-testid="start-conversion"]');
+      return Boolean(start) && !start.disabled;
+    },
+    null,
+    { timeout, ...POLL },
+  );
+  await button.click();
+}
+
+// Adds one file as the newest card, clicks Start, and waits for done or error. The new card is
 // appended, so its index is the count before the add.
 async function convertOne(page, file, timeout = CONVERT_TIMEOUT) {
   const before = await cardCount(page);
   await addFiles(page, [file]);
+  await startConversion(page);
   const pick = { index: before };
   const state = await waitCard(page, pick, ["done", "error"], timeout);
   return { pick, state };
@@ -888,6 +905,7 @@ async function testT6(env) {
   assert(revoked, "old blob URL still loads in a <video> element after remove");
 
   await addFiles(page, [fixture("h264_opus"), fixture("h264_mp3")]);
+  await startConversion(page);
   await waitCard(page, { name: "h264_opus.mkv" }, ["done"]);
   await waitCard(page, { name: "h264_mp3.mkv" }, ["done"]);
   await page.locator(testid("clear-finished")).click();
@@ -900,7 +918,9 @@ async function testT7(env) {
   const pageA = await openPageIn(env, context, shared.root);
   const pageB = await openPageIn(env, context, shared.root);
   await addFiles(pageA, [fixture("h264_aac")]);
+  await startConversion(pageA);
   await addFiles(pageB, [fixture("hevc_aac")]);
+  await startConversion(pageB);
   await waitCard(pageA, { index: 0 }, ["done"]);
   await waitCard(pageB, { index: 0 }, ["done"]);
   const shaA1 = await downloadSha(pageA, { index: 0 }, path.join(WORK, "t7-a1.mp4"));
@@ -972,6 +992,8 @@ async function testT8(env) {
 
   await waitForState(page, ["ready"], 10000);
   if (preAdded && (await page.locator(jobSelByName("h264_aac.mkv")).count()) > 0) {
+    // the card added during init stays ready until Start is clicked here (DESIGN rev 4)
+    await startConversion(page);
     const state = await waitCard(page, { name: "h264_aac.mkv" }, ["done", "error"]);
     await expectDone(page, { name: "h264_aac.mkv" }, state);
   } else {
@@ -988,6 +1010,7 @@ async function testT9(env) {
   const smallSha = await downloadSha(page, small.pick, path.join(WORK, "t9-small-before.mp4"));
 
   await addFiles(page, [BIG_IN]);
+  await startConversion(page);
   const big = { index: 1 };
   await waitCard(page, big, ["converting"], 900000, 25);
   const beforeCancel = await opfsOutNames(page);
@@ -1115,6 +1138,7 @@ async function testT11(env) {
 async function testT12(env) {
   const page = await openApp(env, { url: shared.root, extraInit: [{ fn: framePerf }] });
   await addFiles(page, [BIG_IN]);
+  await startConversion(page);
   const pick = { index: 0 };
   await waitCard(page, pick, ["converting"], 900000, 25);
   await page.evaluate(() => {
@@ -1174,6 +1198,8 @@ async function testT13(env) {
     { timeout: 30000, ...POLL },
   );
   await page.locator(testid("file-input")).setInputFiles(files);
+  // the three files wait as ready; one Start converts them (DESIGN rev 4)
+  await startConversion(page);
 
   let maxActive = 0;
   let sawQueued = false;
@@ -1421,6 +1447,7 @@ async function testT17(env) {
   }
   assert(log.nonLocal.length === 0, `non-local requests allowed: ${log.nonLocal.slice(0, 3).join(", ")}`);
   const page2Result = await addFiles(page, [fixture("h264_aac")]);
+  await startConversion(page);
   const state = await waitCard(page, { name: page2Result[0] }, ["done", "error"]);
   assert(state === "done", `normal conversion failed after the probe: ${state}`);
   return `fetch rejected + violation; ${wsNote}; no external request allowed`;
@@ -1457,6 +1484,7 @@ async function testT19a(env) {
   const first = BIG ? BIG_IN : fixture("h264_aac");
   const running = BIG ? ["converting"] : ["queued", "analyzing", "converting"];
   await addFiles(page, [first, fixture("h264_opus"), fixture("h264_mp3")]);
+  await startConversion(page);
   const firstName = path.basename(first);
   const state = await waitCard(
     page,
@@ -1555,9 +1583,27 @@ async function testT20(env) {
 
 const T21_ORDER = ["skip-link", "privacy-badge", "theme-toggle", "about-open", "nav-item", "browse", "job-download", "job-remove"];
 
+// Moves focus forward with Tab from the top of the page until the element with this testid has
+// focus. Returns the number of Tab presses, or 0 when it was not reached.
+async function tabUntilTestid(page, id, max = 90) {
+  await page.evaluate(() => {
+    if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+  });
+  for (let i = 1; i <= max; i += 1) {
+    await page.keyboard.press("Tab");
+    const focused = await page.evaluate(() => document.activeElement && document.activeElement.dataset.testid);
+    if (focused === id) return i;
+  }
+  return 0;
+}
+
 async function testT21(env) {
   const page = await openApp(env, { url: shared.root });
   await addFiles(page, [fixture("h264_aac"), fixture("h264_opus")]);
+  // Start is reachable with Tab while files are ready, and Enter on it starts the conversion
+  const startTabs = await tabUntilTestid(page, "start-conversion");
+  assert(startTabs > 0, "Start conversion is not reachable with Tab while files are ready");
+  await page.keyboard.press("Enter");
   await waitCard(page, { index: 0 }, ["done"]);
   await waitCard(page, { index: 1 }, ["done"]);
 
@@ -1632,6 +1678,13 @@ async function testT21(env) {
   await waitUntil(async () => (await cardCount(page)) === 0, 5000, "last card not removed with Enter");
   const focusAfterLast = await page.evaluate(() => document.activeElement && document.activeElement.dataset.testid);
   assert(focusAfterLast === "browse", `focus after last removal: ${focusAfterLast}, expected browse`);
+
+  // Space operates Start too: a new ready file, Tab to Start, Space
+  await addFiles(page, [fixture("h264_aac")]);
+  const spaceTabs = await tabUntilTestid(page, "start-conversion");
+  assert(spaceTabs > 0, "Start conversion is not reachable with Tab for the Space run");
+  await page.keyboard.press("Space");
+  await waitCard(page, { index: 0 }, ["done"]);
 
   // Icon-only shell buttons carry an accessible name.
   for (const id of ["theme-toggle", "about-open"]) {
@@ -2028,6 +2081,7 @@ async function testT30(env) {
   await client.send("Storage.overrideQuotaForOrigin", { origin: shared.origin, quotaSize: 4 * 1024 * 1024 * 1024 });
   const before = await cardCount(page);
   await addFiles(page, [base]);
+  await startConversion(page);
   const pick = { index: before };
   await waitUntil(
     async () => {
@@ -2433,6 +2487,7 @@ async function readOpfsDirFile(page, dirName, name) {
   return Buffer.from(b64, "base64");
 }
 
+// SPEC CHANGE (DESIGN rev 4): workflow is now add files -> choose location -> Start; previously asserted a location gate.
 async function testT37(env) {
   const src = fixture("h264_aac");
   const refPage = await openApp(env, { url: shared.root });
@@ -2441,24 +2496,37 @@ async function testT37(env) {
   const refFile = path.join(WORK, "t37-ref.mp4");
   await downloadFrom(refPage, ref.pick, refFile);
 
-  // first visit: nothing can be added until a folder is chosen
+  // first visit: files can be added at once; the location defaults to normal downloads
   const page = await firstVisitPage(env);
-  assert((await barMode(page)) === "unset", `bar mode ${await barMode(page)}`);
-  assert(await inputDisabled(page), "files can be added before a folder is chosen");
-  const sub = (await page.locator(testid("dropzone-sub")).textContent()).trim();
-  assert(/Choose where to save/.test(sub), `dropzone hint "${sub}"`);
+  assert((await barMode(page)) === "browser", `bar mode ${await barMode(page)}`);
+  assert(!(await inputDisabled(page)), "the dropzone is disabled on the first visit");
 
+  // an added file is only ready: nothing converts until Start is clicked
+  const firstCount = await cardCount(page);
+  await addFiles(page, [src]);
+  const one = { pick: { index: firstCount }, state: null };
+  assert((await waitCard(page, one.pick, ["ready"], 10000)) === "ready", "the new card is not ready");
+  await sleep(1000);
+  assert((await stateOfPick(page, one.pick)) === "ready", `the file moved to ${await stateOfPick(page, one.pick)} without Start`);
+  assert(!(await cardOf(page, one.pick).locator(testid("job-progress")).isVisible()), "a ready card shows progress");
+  assert(await page.locator(testid("start-conversion")).isEnabled(), "Start is disabled with a ready file");
+
+  // choose a folder with the mock picker; choosing it does not start anything
   await page.locator(testid("destination-choose")).click();
   await waitUntil(async () => (await barMode(page)) === "folder", 10000, "the bar never switched to folder mode");
   const calls = await dirPickerCalls(page);
   assert(calls.length === 1 && calls[0].id === "mkv2mp4-output" && calls[0].mode === "readwrite", `picker call ${JSON.stringify(calls)}`);
   assert(calls[0].active === true, "the folder dialog was opened without an active user gesture");
   assert((await page.locator(testid("destination-name")).textContent()) === "dest-folder", "folder name not shown");
-  assert(!(await inputDisabled(page)), "the dropzone is still disabled after choosing a folder");
+  assert(!(await inputDisabled(page)), "the dropzone is disabled after choosing a folder");
+  assert((await stateOfPick(page, one.pick)) === "ready", "choosing a folder started the conversion");
 
-  // two conversions of the same file: neither may replace the other
-  const one = await convertOne(page, src);
+  // Start: the ready file is written into the folder
+  await startConversion(page);
+  one.state = await waitCard(page, one.pick, ["done", "error"]);
   await expectDone(page, one.pick, one.state);
+
+  // a second conversion of the same file: neither may replace the other
   const two = await convertOne(page, src);
   await expectDone(page, two.pick, two.state);
   const note1 = await cardText(page, one.pick, testid("job-saved-note"));
@@ -2486,45 +2554,52 @@ async function testT37(env) {
   await sleep(500);
   assert((await opfsDirNames(page, "dest-folder")).length === 2, "removing a card deleted a saved file");
 
-  // the folder is not remembered across visits: ask again
+  // the folder is not remembered across visits: the page starts in normal downloads again
   await page.reload({ waitUntil: "load" });
   await waitForState(page, ["ready"], 30000);
-  assert((await barMode(page)) === "unset", `after reload: ${await barMode(page)}`);
-  return "asked first, folder shown, two same-named files kept side by side, byte-identical, asked again next visit";
+  assert((await barMode(page)) === "browser", `after reload: ${await barMode(page)}`);
+  return "files addable first; nothing converts before Start; folder chosen then Start; two same-named files kept side by side, byte-identical; folder not remembered";
 }
 
+// SPEC CHANGE (DESIGN rev 4): workflow is now add files -> choose location -> Start; previously asserted a location gate.
 async function testT38(env) {
   const src = fixture("h264_aac");
   const page = await firstVisitPage(env);
+  assert((await barMode(page)) === "browser" && !(await inputDisabled(page)), "first visit is not in normal downloads mode");
 
-  // closing the dialog changes nothing
+  // closing the folder dialog changes nothing
   await setDirPickerMode(page, "abort");
   await page.locator(testid("destination-choose")).click();
   await sleep(500);
-  assert((await barMode(page)) === "unset" && (await inputDisabled(page)), "cancelling the folder dialog changed the page");
+  assert((await barMode(page)) === "browser" && !(await inputDisabled(page)), "cancelling the folder dialog changed the page");
 
-  // normal downloads: remembered, files can be added, result is a download
-  await page.locator(testid("destination-browser")).click();
-  assert((await barMode(page)) === "browser" && !(await inputDisabled(page)), "downloads mode not active");
-  await page.reload({ waitUntil: "load" });
-  await waitForState(page, ["ready"], 30000);
-  assert((await barMode(page)) === "browser", "the download choice was not remembered");
-  const done = await convertOne(page, src);
-  await expectDone(page, done.pick, done.state);
-  assert((await cardOf(page, done.pick).locator(testid("job-download")).count()) === 1, "no Download link in downloads mode");
-  assert((await cardOf(page, done.pick).locator(testid("job-saved-note")).count()) === 0, "saved note in downloads mode");
-
-  // switching to a folder later is one click
+  // a file is added, the folder is chosen, then 'Use normal downloads instead' before Start:
+  // the choice made at Start wins, so the result is a download
   await setDirPickerMode(page, "ok");
+  const earlyCount = await cardCount(page);
+  await addFiles(page, [src]);
+  const early = { pick: { index: earlyCount }, state: null };
+  await page.locator(testid("destination-choose")).click();
+  await waitUntil(async () => (await barMode(page)) === "folder", 10000, "no switch to folder mode");
+  await page.locator(testid("destination-browser")).click();
+  assert((await barMode(page)) === "browser", "could not switch back to downloads before Start");
+  await startConversion(page);
+  early.state = await waitCard(page, early.pick, ["done", "error"]);
+  await expectDone(page, early.pick, early.state);
+  assert((await cardOf(page, early.pick).locator(testid("job-download")).count()) === 1, "no Download link in downloads mode");
+  assert((await cardOf(page, early.pick).locator(testid("job-saved-note")).count()) === 0, "saved note in downloads mode");
+
+  // switching to a folder is one click; the next file is saved into it
   await page.locator(testid("destination-choose")).click();
   await waitUntil(async () => (await barMode(page)) === "folder", 10000, "no switch to folder mode");
   const next = await convertOne(page, src);
   await expectDone(page, next.pick, next.state);
   assert(/Saved to the folder dest-folder/.test(await cardText(page, next.pick, testid("job-saved-note"))), "second file not saved to the folder");
-  // and back
+
+  // and back to normal downloads
   await page.locator(testid("destination-browser")).click();
   assert((await barMode(page)) === "browser", "could not go back to downloads");
-  return "dialog cancelled -> unchanged; downloads choice remembered; folder and downloads can be switched any time";
+  return "dialog cancelled -> unchanged; folder then downloads before Start: downloads wins; folder and downloads switchable";
 }
 
 async function setDirPickerMode(page, mode) {
@@ -2533,12 +2608,17 @@ async function setDirPickerMode(page, mode) {
   }, mode);
 }
 
+// Step 3 gets a Start click (DESIGN rev 4): a file added here waits as ready until Start.
 async function testT39(env) {
   const page = await firstVisitPage(env);
   await setDirPickerMode(page, "denied");
   await page.locator(testid("destination-choose")).click();
   await waitUntil(async () => (await barMode(page)) === "folder", 10000, "no folder mode");
-  const failed = await convertOne(page, fixture("h264_aac"));
+  const failedCount = await cardCount(page);
+  await addFiles(page, [fixture("h264_aac")]);
+  const failed = { pick: { index: failedCount }, state: null };
+  await startConversion(page);
+  failed.state = await waitCard(page, failed.pick, ["done", "error"]);
   assert(failed.state === "error", `expected an error, got ${failed.state}`);
   const code = (await cardOf(page, failed.pick).locator(testid("job-error-code")).textContent()).trim();
   assert(code === "SAVE_DENIED", `code ${code}`);
@@ -2566,6 +2646,7 @@ async function testT40(env) {
   await waitUntil(async () => (await barMode(page)) === "folder", 10000, "no folder mode");
   const before = await cardCount(page);
   await addFiles(page, [base]);
+  await startConversion(page);
   const pick = { index: before };
   await waitUntil(
     async () => Number(await cardOf(page, pick).locator(testid("job-progress")).getAttribute("aria-valuenow")) >= 5,
@@ -2698,6 +2779,98 @@ async function testT42(env) {
   return "3 E-AC-3 tracks kept (3 audio chips); output has 1 video + 3 eac3; ffmpeg decodes it";
 }
 
+// ---------- T43-T44: add files first, choose where to save, then Start; per-file Save as ----------
+
+// The label of the Start button, trimmed.
+const startLabel = (page) => page.locator(testid("start-conversion")).textContent().then((t) => (t || "").trim());
+
+async function testT43(env) {
+  const page = await openApp(env, { url: shared.root });
+  const empty = ((await page.locator(testid("empty-state")).textContent()) || "").trim();
+  assert(/Start conversion/.test(empty), `empty state does not mention Start: "${empty}"`);
+
+  // two files: both wait as ready and Start converts both
+  const start = page.locator(testid("start-conversion"));
+  await addFiles(page, [fixture("h264_aac"), fixture("h264_opus")]);
+  assert((await stateOfPick(page, { index: 0 })) === "ready", "the first file is not ready");
+  assert((await stateOfPick(page, { index: 1 })) === "ready", "the second file is not ready");
+  await waitUntil(async () => (await startLabel(page)) === "Start conversion (2 files)", 10000, `Start label is "${await startLabel(page)}"`);
+  assert(await start.isEnabled(), "Start is disabled with two ready files");
+  await startConversion(page);
+  assert(await start.isDisabled(), "Start stays enabled after it converted every ready file");
+  await expectDone(page, { index: 0 }, await waitCard(page, { index: 0 }, ["done", "error"]));
+  await expectDone(page, { index: 1 }, await waitCard(page, { index: 1 }, ["done", "error"]));
+  const order = await page.evaluate(() =>
+    Array.from(document.querySelectorAll('[data-testid="job"]')).map((card) => card.dataset.name),
+  );
+  assert(JSON.stringify(order) === JSON.stringify(["h264_aac.mkv", "h264_opus.mkv"]), `card order ${JSON.stringify(order)}`);
+
+  // a file added after Start is ready and waits for another Start
+  await addFiles(page, [fixture("h264_ac3")]);
+  const late = { index: 2 };
+  assert((await waitCard(page, late, ["ready"], 10000)) === "ready", "the file added after Start is not ready");
+  await sleep(1000);
+  assert((await stateOfPick(page, late)) === "ready", `the late file moved to ${await stateOfPick(page, late)} without Start`);
+  assert(await start.isEnabled(), "Start is disabled although a file is ready");
+  await waitUntil(async () => (await startLabel(page)) === "Start conversion", 10000, `Start label is "${await startLabel(page)}"`);
+  await startConversion(page);
+  const lateState = await waitCard(page, late, ["done", "error"]);
+  await expectDone(page, late, lateState);
+  return "empty state names Start; two ready cards; Start converts both in order; a file added after Start waits for the next Start";
+}
+
+async function testT44(env) {
+  // firstVisitPage has the mock folder picker and the mock Save-as picker (returns saved-N.mp4)
+  const page = await firstVisitPage(env);
+  await page.locator(testid("destination-choose")).click();
+  await waitUntil(async () => (await barMode(page)) === "folder", 10000, "no folder mode");
+
+  const aCount = await cardCount(page);
+  await addFiles(page, [fixture("h264_aac")]);
+  const a = { index: aCount };
+  assert((await stateOfPick(page, a)) === "ready", "the file is not ready");
+  const saveAsA = cardOf(page, a).locator(testid("job-save-as"));
+  assert((await saveAsA.getAttribute("aria-label")) === "Save h264_aac.mkv as\u2026", `accessible name "${await saveAsA.getAttribute("aria-label")}"`);
+  await saveAsA.click();
+  await cardOf(page, a)
+    .locator(testid("job-output-name"))
+    .filter({ hasText: "Will be saved as saved-1.mp4" })
+    .waitFor({ timeout: 10000 });
+  const calls = await pickerCalls(page);
+  assert(
+    calls.length === 1 && calls[0].suggestedName === "h264_aac.mp4" && calls[0].active === true,
+    `save picker call ${JSON.stringify(calls)}`,
+  );
+
+  // a second ready file gets its own Save as, then is removed: its empty file must go
+  const bCount = await cardCount(page);
+  await addFiles(page, [fixture("h264_opus")]);
+  const b = { index: bCount };
+  await cardOf(page, b).locator(testid("job-save-as")).click();
+  await cardOf(page, b)
+    .locator(testid("job-output-name"))
+    .filter({ hasText: "Will be saved as saved-2.mp4" })
+    .waitFor({ timeout: 10000 });
+  await cardOf(page, b).locator(testid("job-remove")).click();
+  await waitUntil(async () => (await cardCount(page)) === 1, 5000, "the removed ready card is still there");
+  await waitUntil(
+    async () => !(await opfsAllNames(page)).includes("saved-2.mp4"),
+    5000,
+    "the empty file of the removed ready card is still there",
+  );
+  assert((await opfsAllNames(page)).includes("saved-1.mp4"), "the other card's chosen file was removed");
+
+  // Start: the card with a chosen file writes into it; the folder choice is not used for it
+  await startConversion(page);
+  const state = await waitCard(page, a, ["done", "error"]);
+  await expectDone(page, a, state);
+  const bytes = await readOpfsFile(page, "saved-1.mp4");
+  assert(bytes.length > 0 && bytes.subarray(4, 8).toString("latin1") === "ftyp", "saved-1.mp4 is not an MP4");
+  const folderNames = await opfsDirNames(page, "dest-folder");
+  assert(folderNames.length === 0, `the folder was used for the Save-as job: ${JSON.stringify(folderNames)}`);
+  return "Save as shows the chosen name; Remove deletes the empty file of a ready card; output lands in the chosen file, folder ignored";
+}
+
 const TESTS = [
   { id: "T1", title: "OPFS convert h264_aac at /video-convertor/ (chips, download, ffprobe, preview)", timeoutMs: 300000, run: testT1 },
   { id: "T2", title: "in-memory sink (?nofs=1) gives the same bytes, no OPFS files", timeoutMs: 300000, run: testT2 },
@@ -2735,12 +2908,14 @@ const TESTS = [
   { id: "T33", title: "save dialog cancelled -> card unchanged; unwritable file -> SAVE_FAILED; next try works", timeoutMs: 300000, run: testT33 },
   { id: "T34", title: "big file to a chosen file: cancel leaves nothing behind; a full save completes with the size verified", big: true, timeoutMs: 1800000, run: testT34 },
   { id: "T35", title: "Save-to-file button only where it can help (not for damaged files, not without the save dialog)", timeoutMs: 300000, run: testT35 },
-  { id: "T37", title: "first visit: asks for a folder before files can be added; every file lands in it under a free name, byte-identical", timeoutMs: 300000, run: testT37 },
-  { id: "T38", title: "folder dialog cancelled -> unchanged; 'normal downloads' is remembered; folder and downloads switchable", timeoutMs: 300000, run: testT38 },
+  { id: "T37", title: "first visit: files addable first, nothing converts before Start; folder chosen then Start; every file lands in it under a free name, byte-identical", timeoutMs: 300000, run: testT37 },
+  { id: "T38", title: "folder dialog cancelled -> unchanged; folder and normal downloads switchable before Start", timeoutMs: 300000, run: testT38 },
   { id: "T39", title: "folder permission lost -> SAVE_DENIED, and 'Save to a file' recovers", timeoutMs: 300000, run: testT39 },
   { id: "T40", title: "big file into the chosen folder: cancel leaves the folder empty; a full save completes", big: true, timeoutMs: 1800000, run: testT40 },
   { id: "T41", title: "multi-audio + dropped track note: PCM track shown in a visible notice, AAC tracks kept; supported file shows no notice", timeoutMs: 300000, run: testT41 },
   { id: "T42", title: "E-AC-3 three-audio file: three eac3 tracks kept in the MP4 and decoded by ffmpeg", timeoutMs: 300000, run: testT42 },
+  { id: "T43", title: "workflow: two files ready, Start converts both in order, a file added after Start waits for the next Start", timeoutMs: 300000, run: testT43 },
+  { id: "T44", title: "per-file Save as: 'Will be saved as' on a ready card, output lands in the chosen file (folder ignored), removing it deletes the empty file", timeoutMs: 300000, run: testT44 },
 ];
 
 // ---------- main ----------
